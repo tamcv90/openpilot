@@ -157,7 +157,7 @@ struct DriveContent: View {
           HStack(alignment: .top, spacing: 16) {
             VStack(spacing: 16) {
               DriveHeroCard(state: state, drive: drive, setSpeed: setSpeed)
-              DriveSpeedCard(drive: drive, setSpeed: setSpeed)
+              if drive.supportsSetSpeed { DriveSpeedCard(drive: drive, setSpeed: setSpeed) }
             }
             VStack(spacing: 16) {
               if let bar = drive.tireBar {
@@ -173,7 +173,7 @@ struct DriveContent: View {
           smallModelBanner
           LANSwitchCard(state: state, actions: actions)
           DriveHeroCard(state: state, drive: drive, setSpeed: setSpeed)
-          DriveSpeedCard(drive: drive, setSpeed: setSpeed)
+          if drive.supportsSetSpeed { DriveSpeedCard(drive: drive, setSpeed: setSpeed) }
           if let bar = drive.tireBar {
             TirePressureCard(bar: bar, warn: drive.tireWarn == true)
           }

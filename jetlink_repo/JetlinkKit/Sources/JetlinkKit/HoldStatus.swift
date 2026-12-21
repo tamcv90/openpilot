@@ -87,6 +87,10 @@ public struct HoldStatus: Equatable, Sendable {
   public var tireBar: [Double?]?
   /// The car itself flags a low tire.
   public var tireWarn: Bool?
+  /// Whether the comma's car can take the phone's set speed (`set_speed_ok`).
+  /// Nil from a comma that does not say: the buttons stay, and the command's
+  /// own answer says no.
+  public var setSpeedOK: Bool?
   /// The car's speed as the comma's screen shows it, km/h.
   public var vKph: Int?
   /// The speed limit the comma knows; nil or 0 when none.
@@ -167,6 +171,7 @@ public struct HoldStatus: Equatable, Sendable {
       tireBar = tires.map { ($0 as? NSNumber)?.doubleValue }
     }
     tireWarn = d["tire_warn"] as? Bool
+    setSpeedOK = d["set_speed_ok"] as? Bool
     limitSource = d["limit_src"] as? String
     if let c = d["cmd"] as? [String: Any], let id = (c["id"] as? NSNumber)?.uint32Value, let result = c["result"] as? String {
       command = CommandResult(id: id, result: result)

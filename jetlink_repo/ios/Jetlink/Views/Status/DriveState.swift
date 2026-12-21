@@ -14,6 +14,9 @@ struct DriveState: Equatable {
   /// Tire pressures in bar (FL, FR, RL, RR), when the comma sends them.
   var tireBar: [Double?]?
   var tireWarn: Bool?
+  /// False when the comma says its car cannot take the phone's set speed:
+  /// the set speed controls are then not shown at all.
+  var supportsSetSpeed = true
   /// The car's speed, km/h.
   var vKph: Int?
   /// The speed limit the comma knows, and where from.
@@ -36,6 +39,7 @@ struct DriveState: Equatable {
     vKph = hold?.vKph
     tireBar = hold?.tireBar
     tireWarn = hold?.tireWarn
+    supportsSetSpeed = hold?.setSpeedOK != false
     guard let tap, let feedback = tap.feedback(now: now) else { return }
     tapKph = tap.command.kph
     tapText = feedback.text
@@ -49,12 +53,14 @@ struct DriveState: Equatable {
   /// engaged. It also needs openpilot longitudinal, which it does not send
   /// here: the command's own result says when that is the missing piece.
   var canSetSpeed: Bool {
+    guard supportsSetSpeed else { return false }
     guard let engaged else { return setKph != nil }
     return engaged && setKph != nil
   }
 
   /// Why the speed buttons cannot work now, in a line for the driver.
   var speedHint: String? {
+    if !supportsSetSpeed { return nil }
     if engaged == false {
       return setKph == nil ? "Engage openpilot, then turn cruise on." : "Engage openpilot to set speed."
     }

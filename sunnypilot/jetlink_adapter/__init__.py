@@ -262,9 +262,12 @@ def adapter_class():
       if cs_sp is not None:
         out.update(self._limit(cs_sp))
         out.update(self._tires(cs_sp))
-      if (phone := _phone_speed()) is not None:
-        if (said := phone.phone_result()) is not None:
-          out['cmd'] = said   # the car's: pressing, done, rejected:<why>
+      # Whether the phone should offer its set speed buttons at all: only a car
+      # with the module below can press its own speed buttons
+      phone = _phone_speed()
+      out['set_speed_ok'] = phone is not None
+      if phone is not None and (said := phone.phone_result()) is not None:
+        out['cmd'] = said   # the car's: pressing, done, rejected:<why>
       return out
 
     @staticmethod

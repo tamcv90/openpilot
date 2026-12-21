@@ -136,24 +136,35 @@ struct DriveHeroCard: View {
     .layoutPriority(1)
   }
 
+  private func limitSign(_ limit: Int) -> some View {
+    VStack(spacing: 5) {
+      SpeedLimitSign(kph: limit, size: 76)
+      Text(drive.limitSourceTitle ?? "Limit")
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(.white.opacity(0.6))
+    }
+  }
+
   private var limitControl: some View {
     VStack(spacing: 5) {
       if let limit = drive.limitKph {
-        Button {
-          setSpeed(limit)
-        } label: {
-          VStack(spacing: 5) {
-            SpeedLimitSign(kph: limit, size: 76)
-            Text(drive.limitSourceTitle ?? "Limit")
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(.white.opacity(0.6))
+        if drive.supportsSetSpeed {
+          Button {
+            setSpeed(limit)
+          } label: {
+            limitSign(limit)
           }
+          .buttonStyle(.plain)
+          .disabled(!drive.canSetSpeed)
+          .opacity(drive.canSetSpeed ? 1 : 0.55)
+          .accessibilityLabel("Set speed to the speed limit, \(limit) km/h")
+          .accessibilityHint(drive.canSetSpeed ? "Tapping sets the car's cruise speed." : (drive.speedHint ?? ""))
+        } else {
+          // The car cannot take a set speed from the phone: the limit is only shown
+          limitSign(limit)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Speed limit \(limit) km/h")
         }
-        .buttonStyle(.plain)
-        .disabled(!drive.canSetSpeed)
-        .opacity(drive.canSetSpeed ? 1 : 0.55)
-        .accessibilityLabel("Set speed to the speed limit, \(limit) km/h")
-        .accessibilityHint(drive.canSetSpeed ? "Tapping sets the car's cruise speed." : (drive.speedHint ?? ""))
       } else {
         VStack(spacing: 5) {
           ZStack {

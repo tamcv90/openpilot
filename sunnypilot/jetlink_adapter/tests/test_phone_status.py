@@ -139,7 +139,13 @@ class TestThePhone(ParamsDir):
   def test_a_car_with_no_such_module_refuses_the_set_speed(self):
     with self.with_sm(), mock.patch.object(jetlink_adapter, '_phone_speed', lambda: None):
       assert jetlink_adapter.adapter().command({'id': 1, 'cmd': 'set_speed', 'kph': 50}) == 'rejected:unsupported'
-      assert 'cmd' not in jetlink_adapter.adapter().car_status()
+      st = jetlink_adapter.adapter().car_status()
+      assert 'cmd' not in st
+      assert st['set_speed_ok'] is False   # the phone hides its set speed buttons
+
+  def test_a_car_with_the_module_says_the_set_speed_is_ok(self):
+    with self.with_sm():
+      assert jetlink_adapter.adapter().car_status()['set_speed_ok'] is True
 
   def test_the_cars_word_is_in_the_status(self):
     self.car.said = {'id': 7, 'result': 'done'}

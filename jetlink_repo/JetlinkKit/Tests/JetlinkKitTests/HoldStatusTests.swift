@@ -47,6 +47,16 @@ struct HoldStatusTests {
     #expect(HoldStatus(holdMs: 80, pipelined: true, p50Ms: 40, p99Ms: 30, maxMs: 70).autoHint == nil)
   }
 
+  @Test("A comma whose car cannot take the phone's set speed says so; an older one says nothing")
+  func setSpeedSupport() throws {
+    let no = try #require(HoldStatus(json: ["engaged": true, "set_kph": 60, "set_speed_ok": false]))
+    #expect(no.setSpeedOK == false)
+    let yes = try #require(HoldStatus(json: ["engaged": true, "set_kph": 60, "set_speed_ok": true]))
+    #expect(yes.setSpeedOK == true)
+    let old = try #require(HoldStatus(json: ["engaged": true, "set_kph": 60]))
+    #expect(old.setSpeedOK == nil)
+  }
+
   @Test("The car's state and the last command's outcome, when the comma sends them")
   func carState() throws {
     let s = try #require(HoldStatus(json: [
