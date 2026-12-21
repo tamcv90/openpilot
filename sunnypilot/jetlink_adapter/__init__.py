@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import functools
 import os
+import sys
 import time
 from collections import namedtuple
 from pathlib import Path
@@ -57,6 +58,9 @@ CHESTNUT_IDS = frozenset({(0xADD1, 0x0001), (0x3801, 0x0001), (0x174C, 0x2464), 
 
 # what the adapter's in_control() reads; carState too, so a dead card counts as in control
 IN_CONTROL = ('carState', 'carControl', 'carControlSP')
+# the phone's set speed buttons (Adapter.command), km/h
+PHONE_KPH_MIN = 20
+PHONE_KPH_MAX = 100
 
 # where the build puts the warp for each camera (SConscript, compile_warp.py)
 # and jetlink loads it from: in the fork's tree, never in jetlink_repo, and
@@ -105,6 +109,17 @@ def link_on() -> bool:
 
 
 @functools.cache
+def _phone_speed():
+  """The car interface's module that presses the car's speed buttons for the
+  phone (request(id, kph), phone_result()), or None where there is none."""
+  try:
+    import importlib
+    return importlib.import_module('openpilot.sunnypilot.selfdrive.car.vf_phone_speed')
+  except Exception:
+    return None
+
+
+@functools.cache
 def adapter_class():
   """Adapter, defined on first use: its base is jetlink's."""
   from jetlink.openpilot.interface import Keys
@@ -145,6 +160,28 @@ def adapter_class():
       # modeld_v2's, which its tinygrad runner reads off the model
       from openpilot.sunnypilot.modeld_v2.constants import ModelConstants
       return ModelConstants
+
+    def camera_clients(self):
+      # the early warp's cameras (jetlink.openpilot.ahead): modeld's two, as
+      # modeld_v2 pairs them, connected and conflating. None leaves every
+      # frame warped when camerad publishes it, as before
+      from msgq.visionipc import VisionIpcClient, VisionStreamType
+      available = VisionIpcClient.available_streams("camerad", block=False)
+      if not available:
+        return None
+      main_kind = VisionStreamType.VISION_STREAM_ROAD
+      if main_kind not in available:
+        main_kind = VisionStreamType.VISION_STREAM_WIDE_ROAD
+      extra_kind = VisionStreamType.VISION_STREAM_WIDE_ROAD if VisionStreamType.VISION_STREAM_WIDE_ROAD in available else main_kind
+      kinds = [main_kind] if extra_kind == main_kind else [main_kind, extra_kind]
+      clients = [VisionIpcClient("camerad", kind, True) for kind in kinds]
+      end = time.monotonic() + 5.0
+      for client in clients:
+        while not client.connect(False):
+          if time.monotonic() > end:
+            return None
+          time.sleep(0.05)
+      return clients[0], clients[-1]
 
     def engaged(self, sm) -> bool:
       # selfdrived's own answer (enabled or mads.enabled), as controlsd
@@ -197,6 +234,81 @@ def adapter_class():
         return True
       self._in_control_error = None
       return bool(result)
+
+    def car_status(self) -> dict:
+      # What the phone shows while it drives (HOLD_STATUS), from modeld's own
+      # SubMaster: nothing when there is none (no reader of our own, see
+      # _MODELD_SM). Display only
+      sm = _MODELD_SM
+      if sm is None:
+        return {}
+      cs, cc = sm['carState'], sm['carControl']
+      engaged = self.engaged(sm)
+      if not engaged:
+        wheel = 'off'
+      elif cs.steeringPressed or cs.gasPressed:
+        wheel = 'override'
+      elif cc.latActive:
+        wheel = 'active'
+      else:
+        wheel = 'paused'   # MADS with its lateral paused (blinker, brake)
+      v = cs.vCruiseCluster
+      # longActive too: a car whose openpilot long reports cruiseState.enabled false still has a set speed
+      set_kph = int(round(v)) if (cs.cruiseState.enabled or cc.longActive) and 0 < v < 250 else 0
+      # vEgoCluster: what the comma's own screen shows (vEgo with card's hysteresis)
+      out = {'engaged': engaged, 'lat_active': bool(cc.latActive), 'wheel': wheel, 'set_kph': set_kph,
+             'v_kph': int(round(max(0., float(cs.vEgoCluster)) * 3.6))}
+      cs_sp = sm.data.get('carStateSP') if hasattr(sm, 'data') else None
+      if cs_sp is not None:
+        out.update(self._limit(cs_sp))
+        out.update(self._tires(cs_sp))
+      if (phone := _phone_speed()) is not None:
+        if (said := phone.phone_result()) is not None:
+          out['cmd'] = said   # the car's: pressing, done, rejected:<why>
+      return out
+
+    @staticmethod
+    def _tires(cs_sp) -> dict:
+      # Tire pressures where the car interface reports them (carStateSP), bar
+      # FL FR RL RR, None a wheel with no reading; nothing otherwise
+      bars = list(getattr(cs_sp, 'vinfastTirePressure', None) or [])
+      if len(bars) != 4:
+        return {}
+      return {'tire_bar': [round(float(b), 2) if b > 0 else None for b in bars],
+              'tire_warn': bool(getattr(cs_sp, 'vinfastTireAlarm', False))}
+
+    @staticmethod
+    def _limit(cs_sp) -> dict:
+      # The speed limit the car reads off its camera's sign (carStateSP, m/s)
+      car = float(getattr(cs_sp, 'speedLimit', 0.)) * 3.6
+      if 0 < car < 200:
+        return {'limit_kph': int(round(car)), 'limit_src': 'car'}
+      return {'limit_kph': 0}
+
+    def command(self, cmd: dict) -> str:
+      # The phone's set speed buttons. Whether the car can press its own
+      # speed buttons is the car's: a fork without the module below says so
+      if cmd.get('cmd') != 'set_speed':
+        return 'rejected:bad'
+      try:
+        kph = int(cmd['kph'])
+      except (KeyError, TypeError, ValueError):
+        return 'rejected:bad'
+      if (phone := _phone_speed()) is None:
+        return 'rejected:unsupported'
+      sm = _MODELD_SM
+      if sm is None:
+        return 'rejected:not_engaged'
+      cs, cc = sm['carState'], sm['carControl']
+      if not self.engaged(sm):
+        return 'rejected:not_engaged'
+      if not cc.longActive:
+        return 'rejected:not_long'
+      target = min(max(kph, PHONE_KPH_MIN), PHONE_KPH_MAX)
+      phone.request(int(cmd.get('id') or 0), target)
+      _cloudlog().event('jetlink_phone_set_speed', id=cmd.get('id'), asked=kph, target=target,
+                        set_kph=round(float(cs.vCruiseCluster), 1), v_ego_kph=round(float(cs.vEgo) * 3.6, 1))
+      return 'pressing'
 
   return Adapter
 
@@ -333,6 +445,16 @@ def prepare(chestnut: bool = False) -> bool:
 def attach(model, small, cam_w: int, cam_h: int):
   """modeld, once `small` is built: the model to run, `model` unless the link joined."""
   return hooks().attach(model, small, cam_w, cam_h)
+
+
+def before_recv() -> None:
+  """modeld, before it waits for a camera frame: VisionIPC's recv waits
+  holding the interpreter, so the early warp (jetlink.openpilot.ahead), if
+  this modeld runs one, gets its time here first. Nothing where it is not
+  loaded; never raises."""
+  ahead = sys.modules.get('jetlink.openpilot.ahead')
+  if ahead is not None:
+    ahead.before_recv()
 
 
 def handed_over(model) -> bool:

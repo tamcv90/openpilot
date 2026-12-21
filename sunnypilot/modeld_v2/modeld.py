@@ -48,6 +48,7 @@ from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.models.helpers import get_active_bundle
 from openpilot.sunnypilot import jetlink_adapter
+from openpilot.sunnypilot.modeld_v2.handback_fade import MIN_SPEED as HANDBACK_MIN_SPEED, HandbackFade
 
 PROCESS_NAME = "selfdrive.modeld.modeld_tinygrad"
 BIG_MODEL_TIMEOUT = 60
@@ -679,7 +680,9 @@ def main(demo=False):
 
   # messaging
   pm = PubMaster(["modelV2", "drivingModelData", "cameraOdometry", "modelDataV2SP"] + (["chestnutState"] if CHESTNUT else []))
-  sm = SubMaster(["deviceState", "carState", "roadCameraState", "liveCalibration", "driverMonitoringState", "carControl", "carControlSP", "liveDelay"])
+  sm = SubMaster(["deviceState", "carState", "roadCameraState", "liveCalibration", "driverMonitoringState", "carControl", "carControlSP", "liveDelay"] +
+               # the phone's status (speed limit, tires) reads it: only with the Jetlink link on
+               (["carStateSP"] if jetlink_adapter.link_on() else []))
   # jetlink asks this one whether anything is in control: no reader of its own on carState
   jetlink_adapter.share_submaster(sm)
 
@@ -711,6 +714,8 @@ def main(demo=False):
   # TODO Move smooth seconds to action function
   long_delay = CP.longitudinalActuatorDelay + model.LONG_SMOOTH_SECONDS
   prev_action = log.ModelDataV2.Action()
+  # Jetlink only: eases the wheel over when the large model hands back
+  handback_fade = HandbackFade() if jetlink_adapter.link_on() else None
 
   DH = DesireHelper()
   meta_constants = load_meta_constants()
@@ -723,6 +728,7 @@ def main(demo=False):
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
     while meta_main.timestamp_sof < meta_extra.timestamp_sof + 25000000:
+      jetlink_adapter.before_recv()  # recv holds the GIL: jetlink's early warp, if it runs, gets its time first
       buf_main = vipc_client_main.recv()
       meta_main = FrameMeta(vipc_client_main)
       if buf_main is None:
@@ -843,6 +849,9 @@ def main(demo=False):
       mdv2sp_send = messaging.new_message('modelDataV2SP')
 
       action = model.get_action_from_model(model_output, prev_action, lat_delay + DT_MDL, long_delay + DT_MDL, v_ego)
+      if handback_fade is not None:
+        action.desiredCurvature = handback_fade.apply(model.chestnut, action.desiredCurvature, prev_action.desiredCurvature,
+                                                      sm['carControl'].latActive and v_ego > HANDBACK_MIN_SPEED)
       prev_action = action
       fill_model_msg(drivingdata_send, modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,

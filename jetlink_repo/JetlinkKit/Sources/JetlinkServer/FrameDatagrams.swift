@@ -13,7 +13,7 @@ import JetlinkKit
 /// together: the Swift form of what `TcpTransport.send_datagrams` sends.
 ///
 /// The comma's kernel does its per-packet work once a datagram where TCP does
-/// it once a segment, 7.35 to 4.3 ms a frame on the bench. A frame that loses
+/// it once a segment: 7.35 to 4.3 ms a frame. A frame that loses
 /// a piece is dropped when the next one starts; the comma, which never gets
 /// its reply, publishes its last output again. Only datagrams from the comma's
 /// address with this session's token count. Not thread-safe: the session's
@@ -47,6 +47,10 @@ final class FrameDatagrams {
   init?(local: in_addr, comma: in_addr) {
     let fd = socket(AF_INET, Sys.datagram, 0)
     guard fd >= 0 else { return nil }
+    #if canImport(Darwin)
+      // as the stream (Sys.tune): frames are interactive video, not bulk data
+      Sys.set(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, NET_SERVICE_TYPE_VI)
+    #endif
     // As much as the kernel allows of a few frames; iOS caps it lower than Linux.
     var granted: Int32 = 0
     for size: Int32 in [8 << 20, 4 << 20, 2 << 20, 1 << 20] {

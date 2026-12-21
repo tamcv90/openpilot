@@ -85,7 +85,7 @@ class Transport(ABC):
   # the datagrams can pass each other.
   frames_ahead = False
 
-  def send_ahead(self, msg_type: int, seq: int, parts=()) -> bool:
+  def send_ahead(self, msg_type: int, seq: int, parts=(), timeout: float | None = None) -> bool:
     """One message of a frame going ahead of its request, sent without
     waiting for the peer on the channel that request will follow it on. False
     when it did not go, or not all of it: the peer then has nothing it will
@@ -111,7 +111,7 @@ class Transport(ABC):
     cable, once its server offered them (TcpTransport.use_datagrams)."""
     return False
 
-  def use_datagrams(self, port: int, token: int) -> bool:
+  def use_datagrams(self, port: int, token: int, wifi: bool = False) -> bool:
     """Send those frames to the server's UDP `port` behind its `token`, where
     the link can (TcpTransport); False and nothing changes elsewhere."""
     return False

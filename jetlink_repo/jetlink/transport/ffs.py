@@ -184,7 +184,7 @@ class FfsTransport(StreamTransport):
   # try_send() queues or refuses, never waits, and every frame is on the one endpoint
   frames_ahead = True
 
-  def send_ahead(self, msg_type: int, seq: int, parts=()) -> bool:
+  def send_ahead(self, msg_type: int, seq: int, parts=(), timeout: float | None = None) -> bool:
     return self.try_send(msg_type, seq, parts)
 
   def __init__(self, mount: str = MOUNT, gadget: str | None = None,

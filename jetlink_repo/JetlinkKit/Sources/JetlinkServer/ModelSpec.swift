@@ -14,6 +14,10 @@ public enum ModelConstants {
   public static let hiddenState = "hidden_state"
   /// The input only a stateful graph (openpilot #38916) has.
   public static let statefulFrame = "new_img"
+  /// A queued graph's image inputs, gathered from its image queues: staged
+  /// as a frame's parts land (PolicyQueues.frameStaged), so a vision trunk
+  /// that reads only these may start ahead of the request.
+  public static let queuedFrames = ["img", "big_img"]
   public static let stateOutputPrefix = "next_"
 }
 
@@ -132,6 +136,9 @@ public struct ModelSpec: Sendable, Equatable {
 
   /// What `warp` on the comma produces: narrow and wide stacked.
   public var warpedShape: [Int] {
+    // a stateful graph says its frame's shape itself: (2, 6, H, W) today, and
+    // whatever a full-frame graph takes (camera buffers as they are)
+    if stateful, let frame = input(ModelConstants.statefulFrame) { return frame }
     let (h, w) = modelHW
     return [2, 6, h, w]
   }

@@ -16,6 +16,8 @@ final class FrameReader {
   /// Nothing resynchronises a byte stream mid-message, so one protocol error
   /// is the end of the link.
   private(set) var desynced = false
+  /// When the current message's first byte was read (PhoneTiming).
+  private var firstByteAt: UInt64 = 0
 
   init(capacity: Int) {
     self.capacity = capacity
@@ -40,6 +42,9 @@ final class FrameReader {
     if desynced {
       throw LinkError.desynced("stream desynced; the link must be reopened")
     }
+    // nothing of the next message is buffered between messages: its first
+    // byte is the first read below that returns any
+    if end == start { firstByteAt = 0 }
     try fill(Wire.headerSize, read)
     let header: Wire.Header
     do {
@@ -59,7 +64,7 @@ final class FrameReader {
       start = 0
       end = 0
     }
-    return Message(msgType: header.msgType, seq: header.seq, flags: header.flags, payload: payload)
+    return Message(msgType: header.msgType, seq: header.seq, flags: header.flags, payload: payload, firstByteAt: firstByteAt)
   }
 
   /// Reads until `need` bytes of the current message are buffered.
@@ -67,6 +72,7 @@ final class FrameReader {
     reserve(need)
     while end - start < need {
       end += try read(rx + end, need - (end - start))
+      if firstByteAt == 0 && end > start { firstByteAt = DispatchTime.now().uptimeNanoseconds }
     }
   }
 

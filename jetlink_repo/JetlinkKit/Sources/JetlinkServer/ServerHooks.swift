@@ -1,4 +1,5 @@
 import Foundation
+import JetlinkKit
 
 /// What the USB loop and the sessions tell a host that suspends while the
 /// comma is gone: the Python serve loop's `touch` and `idle` calls.
@@ -33,6 +34,23 @@ public struct ServerHooks: Sendable {
   /// After a frame answered INFER_FAILED for an error the backend marks fatal
   /// (`FatalEngineError`): the daemon exits 3 and systemd restarts it.
   public var fatal: (@Sendable (any Error) -> Void)?
+  /// Offer FrameDecoder.codec in HELLO_RESP's `frame_codecs`, so a comma that
+  /// can compresses each frame's image. Plain frames are taken either way.
+  public var compressedFrames: Bool
+  /// Offer frame datagrams over Wi-Fi too, not only the cable, so a comma
+  /// sends each frame ahead of its request (FRAME_PART), compressed, and the
+  /// vision trunk runs before the request comes. Needs `compressedFrames`:
+  /// a frame ahead goes over Wi-Fi compressed or not at all.
+  public var framesAheadOverWiFi: Bool
+  /// HELLO_RESP's `pipeline`, read at each hello: whether the comma answers
+  /// each frame with the one before (hold 80 ms), waits for it (46 ms), or
+  /// picks by itself ("auto"). nil leaves out the key: the comma's own setting stands.
+  public var pipeline: (@Sendable () -> PipelineMode?)?
+  /// HELLO_RESP's `compress_lan`, read at each hello: whether a comma that
+  /// dialed over Ethernet compresses its frames (and frames ahead). Off, it
+  /// sends them plain, ahead on the stream all the same. Only with
+  /// `compressedFrames`, which stays the master switch; nil leaves it out.
+  public var compressOverLAN: (@Sendable () -> Bool)?
 
   public init(
     telemetry: @escaping @Sendable () -> [String: Any] = { [:] },
@@ -40,7 +58,11 @@ public struct ServerHooks: Sendable {
     sleepAfter: Double = 0,
     gadgetIdle: (@Sendable (GadgetIdleEvent) -> Bool)? = nil,
     shutdown: (@Sendable (_ reason: String) -> (@Sendable () -> Void)?)? = nil,
-    fatal: (@Sendable (any Error) -> Void)? = nil
+    fatal: (@Sendable (any Error) -> Void)? = nil,
+    compressedFrames: Bool = true,
+    framesAheadOverWiFi: Bool = false,
+    pipeline: (@Sendable () -> PipelineMode?)? = nil,
+    compressOverLAN: (@Sendable () -> Bool)? = nil
   ) {
     self.telemetry = telemetry
     self.thermal = thermal
@@ -48,5 +70,9 @@ public struct ServerHooks: Sendable {
     self.gadgetIdle = gadgetIdle
     self.shutdown = shutdown
     self.fatal = fatal
+    self.compressedFrames = compressedFrames
+    self.framesAheadOverWiFi = framesAheadOverWiFi
+    self.pipeline = pipeline
+    self.compressOverLAN = compressOverLAN
   }
 }

@@ -28,7 +28,7 @@ final class NetworkInterfaces {
         case .cable: "USB"
         case .hotspot: "Personal Hotspot"
         case .wifi: "Wi-Fi"
-        case .other: "Other"
+        case .other: "LAN"
         }
       }
 
@@ -51,7 +51,19 @@ final class NetworkInterfaces {
   private(set) var addresses: [Address] = []
   @ObservationIgnored private let monitor = NWPathMonitor()
 
+  // The direct Ethernet cable can be up without being the default internet path.
+  @ObservationIgnored private let wired = NWPathMonitor(requiredInterfaceType: .wiredEthernet)
+  private var wiredNames: Set<String> = []
+
   init() {
+    wired.pathUpdateHandler = { [weak self] path in
+      let names = Set(path.availableInterfaces.filter { $0.type == .wiredEthernet }.map(\.name))
+      Task { @MainActor in
+        self?.wiredNames = names
+        self?.refresh()
+      }
+    }
+    wired.start(queue: DispatchQueue(label: "io.zoompilot.jetlink.wired"))
     refresh()
     monitor.pathUpdateHandler = { [weak self] _ in
       Task { @MainActor in self?.refresh() }
@@ -64,15 +76,30 @@ final class NetworkInterfaces {
     addresses.first { $0.kind == .cable }
   }
 
+  private var lastLAN: String?
+
+  var ethernet: Address? {
+    let adapters = addresses.filter { $0.kind == .other }
+    let host = PhoneNetwork.ethernetHost(
+      candidates: adapters.map { ($0.interface, $0.address) }, wiredNames: wiredNames, lastConnected: lastLAN)
+    return adapters.first { $0.address == host }
+  }
+
+  func rememberLAN(_ local: String) {
+    guard addresses.contains(where: { $0.kind == .other && $0.address == local }) else { return }
+    lastLAN = local
+  }
+
   var wifi: Address? {
     addresses.first { $0.kind == .wifi }
   }
 
   func refresh() {
-    addresses = NetworkInterfaces.read()
+    let current = NetworkInterfaces.read()
+    if addresses != current { addresses = current }
   }
 
-  static func read() -> [Address] {
+  nonisolated static func read() -> [Address] {
     var head: UnsafeMutablePointer<ifaddrs>?
     guard getifaddrs(&head) == 0, let first = head else { return [] }
     defer { freeifaddrs(head) }
@@ -89,10 +116,10 @@ final class NetworkInterfaces {
       guard getnameinfo(socket, socklen_t(socket.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
       let text = String(decoding: host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
       let kind: Address.Kind
-      if text.hasPrefix(NetworkInterfaces.cableNetwork) {
-        kind = .cable  // the comma's lease, whatever iOS names the interface
-      } else if name == "en0" {
+      if name == "en0" {
         kind = .wifi
+      } else if text.hasPrefix(LinkMedium.cableNetwork) {
+        kind = .cable  // the comma's lease, whatever iOS names the interface
       } else if name.hasPrefix("bridge") {
         kind = .hotspot
       } else if name.hasPrefix("pdp_ip") || name.hasPrefix("utun") || name.hasPrefix("ipsec") || name.hasPrefix("awdl") || name.hasPrefix("llw") {
@@ -102,6 +129,6 @@ final class NetworkInterfaces {
       }
       found.append(Address(interface: name, address: text, kind: kind))
     }
-    return found.sorted { ($0.kind, $0.interface) < ($1.kind, $1.interface) }
+    return found.sorted { ($0.kind, $0.interface, $0.address) < ($1.kind, $1.interface, $1.address) }
   }
 }

@@ -20,6 +20,7 @@
 #   sudo jetlink/comma/jetlink-root.sh vm apply|restore  # the link's VM tuning, or the stock values
 #   sudo jetlink/comma/jetlink-root.sh draw off|on       # no current drawn from the port, or the charger's own
 #   sudo jetlink/comma/jetlink-root.sh boot SETTING      # at boot: draw off while the Jetlink setting's file is not 0
+#   sudo jetlink/comma/jetlink-root.sh lan retry IFACE   # restart Ethernet negotiation (stopped, not engaged)
 #
 # For the comma four and the comma 3X only. Both are SDM845 on the same AGNOS
 # kernel (4.9, dwc3 at a600000.dwc3), with configfs, FunctionFS and NCM built
@@ -71,6 +72,10 @@ DNSMASQ_PID=/dev/shm/jetlink-dnsmasq.pid
 DNSMASQ_IF=/dev/shm/jetlink-dnsmasq.if
 DNSMASQ_LEASES=/dev/shm/jetlink-usb0.leases
 SYS_NET=${JETLINK_SYS_NET:-/sys/class/net}
+# the driver must not be using openpilot for the LAN port to renegotiate: the
+# link drops. The owner's code also requires the car to be stopped (vEgo 0).
+ENGAGED_FILE=${JETLINK_IS_ENGAGED:-/data/params/d/IsEngaged}
+ETHTOOL=${JETLINK_ETHTOOL:-ethtool}
 # The cable's receive work (RPS): core 6, the one big core openpilot runs no
 # real-time thread on. It clocks out the rest of each frame and takes the
 # phone's reply, and under load 4.9 hands it to ksoftirqd, which waits behind
@@ -152,7 +157,7 @@ PROC_SYS=${JETLINK_PROC_SYS:-/proc/sys}
 SYSCTL_PREV=${JETLINK_SYSCTL_PREV:-/dev/shm/jetlink-sysctl-prev}
 
 usage() {
-  echo "usage: $0 gadget [--ios] | net | rps | check | teardown | port hold|off|device|reset|source|sink | udc apply|restore|start|stop | vm apply|restore | draw off|on | boot SETTING | wifi tune HOST" >&2
+  echo "usage: $0 gadget [--ios] | net | rps | check | teardown | port hold|off|device|reset|source|sink | udc apply|restore|start|stop | vm apply|restore | draw off|on | boot SETTING | wifi tune HOST | lan retry IFACE" >&2
   exit 2
 }
 
@@ -766,7 +771,8 @@ cmd_wifi() {
   # and harmless to the comma's other connections; a reboot resets it
   [[ "$(sysctl_read net.ipv4.tcp_slow_start_after_idle)" == 0 ]] ||
     sysctl_write net.ipv4.tcp_slow_start_after_idle 0 || true
-  wifi_power_save_off "$dev"
+  # a radio only: a phone on an Ethernet cable has no power save to turn off
+  [[ -d "$SYS_NET/$dev" && ! -e "$SYS_NET/$dev/wireless" ]] || wifi_power_save_off "$dev"
   # set already, and to this rto_min (an older one is replaced)
   "$IP" -4 route show "$host/32" dev "$dev" 2>/dev/null |
     grep -Eq "rto_min( lock)? $WIFI_RTO_MIN( |\$)" && return 0
@@ -774,6 +780,23 @@ cmd_wifi() {
     echo "jetlink: wifi tune: could not set the route to $host on $dev" >&2
     exit 1
   fi
+}
+
+# Restart Ethernet autonegotiation on the comma's USB LAN adapter. The phone
+# asks for this from its Jetlink card only when the car is stopped and not
+# engaged; the link drops for a few seconds and the big model stops until it
+# is back. The owner's code checks vEgo; this repeats the engagement check.
+cmd_lan() {
+  [[ "${1:-}" == retry && $# -eq 2 ]] || usage
+  local iface=$2 engaged
+  [[ -d "$SYS_NET/$iface" ]] || { echo "jetlink: lan retry: no interface $iface" >&2; exit 1; }
+  [[ ! -e "$SYS_NET/$iface/wireless" ]] || { echo "jetlink: lan retry: $iface is wireless" >&2; exit 1; }
+  engaged=$(cat "$ENGAGED_FILE" 2>/dev/null || echo 0)
+  [[ "$engaged" == 0 ]] || {
+    echo "jetlink: lan retry: openpilot is engaged ($ENGAGED_FILE=$engaged)" >&2
+    exit 1
+  }
+  "$ETHTOOL" -r "$iface"
 }
 
 cmd=${1:-}
@@ -790,5 +813,6 @@ case "$cmd" in
   draw) cmd_draw "$@" ;;
   boot) cmd_boot "$@" ;;
   wifi) cmd_wifi "$@" ;;
+  lan) cmd_lan "$@" ;;
   *) usage ;;
 esac

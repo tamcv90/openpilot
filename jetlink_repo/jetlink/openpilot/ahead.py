@@ -25,11 +25,22 @@ the ones modeld computed for the published frame.
 Nothing is assumed that is not checked. A frame's early work is used only if
 camerad published exactly the buffers and frame ids it was made from, under
 the transforms modeld passes now, and was read no earlier than those rows
-landed by the published frame's own start-of-frame stamp. The row timing is
-measured at start (Calibration) on whatever sensor this is, and every frame's
-rows are read again after the publish and compared with what was read early.
-Anything else is the old path for that frame: the warp from modeld's buffers,
-the whole frame in the request.
+landed by the published frame's own start-of-frame stamp, and its rows, read
+again when modeld brings the frame (camerad has published it, so they are
+final), are what was read early. The row timing is measured at start
+(Calibration) on whatever sensor this is. Anything else is the old path for
+that frame: the warp from modeld's buffers, the whole frame in the request.
+The rows are checked before the frame is used, not after: a frame whose rows
+changed goes whole, and only a camera where that keeps happening turns the
+early work off (CHANGED_GIVE_UP). Until 2026-12-13 they were read again after
+the frame had been used, and one difference turned everything off for the
+rest of the drive: three drives that day lost the early warp within seconds
+to minutes of the join.
+
+The GPU is modeld's frame loop's and this module's thread's, and tinygrad's
+device is not for two threads at once: whatever either runs on it, it runs
+holding GPU (2026-12-13: the thread's warp and the small model behind the
+large one, at once, left a GPU signal unset, and modeld died 30 s later).
 
 The stamp is not always the start of the frame: a comma four's came 2 to 5 ms
 late on one frame in twenty of a night drive, with the frame itself on time
@@ -121,6 +132,50 @@ _measured: dict[tuple[int, int], RowTiming] = {}
 
 def now() -> int:
   return time.clock_gettime_ns(BOOT)
+
+
+# before_recv(): the frame loop waits for the early work until this long
+# after the frame's last row lands (camerad publishes it ~2.5 ms after on a
+# comma four), and never longer than HOLD_MAX_NS in all. Past the publish it
+# costs the frame what the early work would have saved. HOLD_MAX_NS is only a
+# guard against a wrong `until`: a frame loop that comes to its wait early must
+# still wait for the work. At 40 ms a pipelined loop, which comes ~10 ms
+# before the planned frame's start of frame, stopped waiting at ~32 ms, just
+# as the work sent its second half, then sat in VisionIPC's recv holding the
+# interpreter, so the work could not say it was done before the frame was
+# taken: ~30% of frames went whole (2026-12-15, skip_passed at ~50 ms)
+HOLD_AFTER_NS = 5_000_000
+HOLD_MAX_NS = 70_000_000
+# A frame whose rows changed between their early read and the publish goes
+# whole (take()). This many such frames among the last CHANGED_WINDOW the
+# frame loop took up say the camera's timing is not what this module thinks,
+# and the early work stops for the rest of the modeld; one now and then (three
+# in a day of drives, 2026-12-13) costs only its own frame
+CHANGED_GIVE_UP = 3
+CHANGED_WINDOW = 1200
+# frames whose rows changed described in the log, a modeld
+CHANGED_LOGS = 8
+
+# The GPU, between modeld's frame loop and this module's thread: tinygrad's
+# device is not for two threads at once. The thread holds it for each warp or
+# learning pass it runs there; the frame loop for the small model it runs
+# while the thread may be working (joining.Joining._run_small). Reentrant: a
+# small model's run may call back into code that takes it
+GPU = threading.RLock()
+
+
+_active = None
+
+
+def before_recv() -> None:
+  """modeld, before it waits for a camera frame: the early warp of this
+  process, if one runs, gets the time it needs (AheadWarp.before_recv)."""
+  ahead = _active
+  if ahead is not None:
+    try:
+      ahead.before_recv()
+    except Exception:
+      pass
 
 
 def sleep_until(t: int, spin: int = 0) -> None:
@@ -338,6 +393,11 @@ class Calibration:
   height: int
   points: list[tuple[int, int]] = field(default_factory=list)   # (ns after sof, frontier row)
   frames: int = 0
+  # for the log when it does not fit: frames with no row changed, with every
+  # row changed, and how late each read came against the offset asked for (ms)
+  unchanged: int = 0
+  all_changed: int = 0
+  lateness: list[float] = field(default_factory=list)
 
   def offset(self) -> int:
     """How far into this frame's readout to look: spread over what a sensor
@@ -348,6 +408,10 @@ class Calibration:
     self.frames += 1
     changed = (before != at).any(axis=1)
     if not changed.any() or changed.all():
+      if changed.any():
+        self.all_changed += 1
+      else:
+        self.unchanged += 1
       return   # before the first row or after the last: no edge in this one
     frontier = int(sample_rows[np.flatnonzero(changed)[-1]])
     self.points.append((after_sof, frontier))
@@ -359,7 +423,10 @@ class Calibration:
   def fit(self) -> RowTiming:
     """The timing, or ValueError saying why this is not one."""
     if len(self.points) < CALIBRATION_MIN_POINTS:
-      raise ValueError(f'only {len(self.points)} of {self.frames} frames showed the readout at a row')
+      late = sorted(self.lateness)
+      raise ValueError(f'only {len(self.points)} of {self.frames} frames showed the readout at a row '
+                       f'({self.unchanged} unchanged, {self.all_changed} all changed, '
+                       f'reads late by p50 {late[len(late) // 2] if late else 0:.1f} max {late[-1] if late else 0:.1f} ms)')
     t, rows = (np.array(x, dtype=np.float64) for x in zip(*self.points, strict=True))
     # a row that happened not to change reads as a frontier too low, never too
     # high: fit, drop what sits well under the line, fit again
@@ -436,15 +503,21 @@ class Early:
   # the image as the table made it, the bytes the host has: AheadWarp's own
   # buffer, good until the thread's next frame
   image: np.ndarray | None = None
+  # when each camera's rows were read, where the cameras were read apart
+  # (AheadWarp._work_by_camera); else both at read_at
+  read_ats: tuple[int, int] | None = None
+  # the image sent was warped again from the published frame and is the same
+  # byte for byte (AheadWarp._same_image): its rows need no other check
+  image_checked: bool = False
+  # over Wi-Fi: when the frame loop stops waiting for this work (about the
+  # publish), after which it is not begun; and set when the work is over
+  give_up: int = 0
+  done: threading.Event | None = None
 
 
-class RowsChanged(RuntimeError):
-  """Rows read early are not what camerad published: this sensor's timing is
-  not what was measured, and nothing of it goes ahead again."""
-
-
-# sensors (width, height) whose rows changed after they were read, and what
-# was seen: for the rest of this modeld, whatever joins come after
+# sensors (width, height) whose rows changed after they were read on too many
+# frames (CHANGED_GIVE_UP), and what was seen: for the rest of this modeld,
+# whatever joins come after
 _distrusted: dict[tuple[int, int], str] = {}
 
 
@@ -472,12 +545,27 @@ class _Ahead:
     self.margin = margin_ns
     self._sensor = (cameras.main.width, cameras.main.height)
     self.timing = timing or _measured.get(self._sensor)
+    if self.timing is None and self._sensor in ROW_TIMING:
+      # A sensor whose timing is known is not measured again: the measurement
+      # needs the frame loop to plan a frame before its readout starts, and
+      # over Wi-Fi, pipelined, modeld takes each frame up some 40 ms after its
+      # publish, by when the next is mostly read out (every read came ~56 ms
+      # late, 2026-12-12). Every frame's rows are still read again when
+      # modeld brings it (_unchanged), and one that changed goes whole.
+      self.timing = RowTiming(*ROW_TIMING[self._sensor])
     self._calibration = None if self.timing is not None else Calibration(cameras.main.height)
     self._lock = threading.Lock()          # held by whoever uses what the thread works with
     self._wake = threading.Condition()
     self._planned = None
     self._early = None
-    self._check = None                     # the last frame used early, for the thread to read again
+    # frames whose rows changed between their early read and the publish:
+    # how many, and when (by take() count) the recent ones were
+    self.changed = 0
+    self._takes = 0
+    self._changed_at: list[int] = []
+    self._changed_logs = 0
+    # how long take() took to read a frame's rows again, ns
+    self._checked: list[int] = []
     self._stop = False
     self._off: str | None = _distrusted.get(self._sensor)
     # the newest frame id the frame loop has taken up: nothing early is made
@@ -500,14 +588,27 @@ class _Ahead:
     # how long before the frame loop came for a frame it was done; this and
     # whatever else a subclass times start over at each report
     self._lead: list[int] = []
-    self._since_report: list[list] = [self._lead, *self._frames.values()]
+    # debug (2026-12-12): ms after the planned frame's start of frame: when
+    # it was planned, its rows were due, the work began and ended; and when the
+    # frame loop took a frame up, after that frame's own start of frame
+    self._dbg = {'plan': [], 'due': [], 'read': [], 'done': [], 'take': [], 'skip_passed': [], 'no_plan': [], 'held': [], 'too_late': [], 'sent_first': [], 'sent_second': [], 'skip_second': []}
+    self._since_report: list[list] = [self._lead, self._checked, *self._frames.values(), *self._dbg.values()]
+    # before_recv(): until when the frame loop gives way to the planned
+    # frame's early work; 0 once that work is over
+    # (until, done): the planned frame's, which the thread sets when that
+    # frame's work is over. Its own Event a frame: the end of a frame's work
+    # that ran late must not end the next one's hold (2026-12-12: one frame
+    # missed made the next miss, half the frames went whole)
+    self._hold: tuple[int, threading.Event] | None = None
     self._thread = threading.Thread(target=self._run, name=self._thread_name, daemon=True)
 
   def _start(self) -> None:
     """The thread, once the subclass has what it works with. None for a
     sensor that is not trusted: off() says why from the first frame."""
+    global _active
     if self._off is None:
       self._thread.start()
+      _active = self
 
   # -- the frame loop's side ------------------------------------------------
 
@@ -521,11 +622,14 @@ class _Ahead:
     with self._lock:
       early, self._early = self._early, None
       self._passed = frame_id
+      self._takes += 1
       self.outcome = 'whole'
       self.cameras.poll()
+      if self.cameras.main.last is not None:
+        self._dbg['take'].append(now() - self.cameras.main.last.sof)
       if self._off is not None:
         return None
-      why = self._mismatch(early, bufs, frame_id) or self._stale(early, transforms)
+      why = self._mismatch(early, bufs, frame_id) or self._stale(early, transforms) or self._unchanged(early)
       if why is not None:
         self.missed += 1
         self.reasons[why] = self.reasons.get(why, 0) + 1
@@ -535,7 +639,6 @@ class _Ahead:
       self.used += 1
       self.outcome = 'ahead'
       self._lead.append(now() - early.done_at)
-      self._check = early
       return early
 
   def timed(self, host_us: int, loop_ns: int) -> None:
@@ -544,6 +647,29 @@ class _Ahead:
     an image sent ahead costs the host whatever it had started on that image,
     and the report says how much."""
     self._frames[self.outcome].append((host_us, loop_ns))
+
+  def _unchanged(self, early) -> str | None:
+    """Why `early` is not this frame's, by its rows: read again now that
+    camerad has published them, they must be what was read early. On the
+    frame loop, before the frame is used."""
+    if getattr(early, 'image_checked', False):
+      return None
+    started = now()
+    changed = self._rows_changed(early)
+    self._checked.append(now() - started)
+    if changed is None:
+      return None
+    self.changed += 1
+    self._changed_at = [n for n in self._changed_at if n > self._takes - CHANGED_WINDOW] + [self._takes]
+    if self._changed_logs < CHANGED_LOGS:
+      self._changed_logs += 1
+      self._log.warning("jetlink: %s; that frame goes whole (%d of the last %d frames)", changed,
+                        len(self._changed_at), CHANGED_WINDOW)
+    if len(self._changed_at) >= CHANGED_GIVE_UP:
+      self._off = f'{len(self._changed_at)} frames of the last {CHANGED_WINDOW}: {changed}'
+      _distrusted[self._sensor] = self._off
+      self._log.warning("jetlink: %s: %s", self._stopped, self._off)
+    return 'rows changed after they were read'
 
   def _mismatch(self, early, bufs: dict, frame_id: int) -> str | None:
     """Why `early` is not the frame modeld brought, by what it was read from."""
@@ -575,9 +701,37 @@ class _Ahead:
     cams = self.cameras
     main, extra = cams.main.next(), cams.extra.next()
     planned = None if main is None or extra is None or not cams.in_step else self._make(frame_id, main, extra, transforms)
+    if planned is None:
+      self._dbg['no_plan'].append(1)
+    else:
+      self._dbg['plan'].append(now() - main.sof)
+      if self.timing is not None and getattr(self.client, 'ahead_split', False):
+        # the frame loop gives way to this frame's early work until it is
+        # done, at the latest about when camerad publishes it (before_recv())
+        planned.give_up = self.timing.landed(main.sof, cams.main.height) + HOLD_AFTER_NS
+        planned.done = threading.Event()
+        self._hold = (planned.give_up, planned.done)
     with self._wake:
       self._planned = planned
       self._wake.notify()
+
+  def before_recv(self) -> None:
+    """The frame loop, about to wait for camerad's next frame: VisionIPC's
+    recv waits holding the interpreter, which this thread needs, so the loop
+    waits here instead, the interpreter free, while the planned frame's early
+    work goes on (2026-12-12: the early work could not start before the
+    publish, 0 of 2400 frames early). Never past about when camerad
+    publishes the frame."""
+    hold = self._hold
+    if hold is None or self._off is not None or self._stop:
+      return
+    until, done = hold
+    started = now()
+    left = min(until, started + HOLD_MAX_NS) - started
+    if left > 0 and not done.is_set():
+      # an Event: the wait lets go of the interpreter, and nothing polls it
+      done.wait(left / 1e9)
+      self._dbg['held'].append(now() - started)
 
   def stop(self) -> None:
     """Nothing more goes ahead, and nothing here waits: for the frame loop,
@@ -585,17 +739,37 @@ class _Ahead:
     with self._wake:
       self._stop = True
       self._wake.notify()
+    hold = self._hold
+    if hold is not None:
+      hold[1].set()
 
   def close(self) -> None:
+    global _active
     self.stop()
+    if _active is self:
+      _active = None
     if self._thread.is_alive():
       self._thread.join(timeout=1.0)
 
   def summary(self) -> dict:
     out = {'used': self.used, 'missed': self.missed, 'reasons': dict(self.reasons), 'off': self._off,
            'timing': None if self.timing is None else (self.timing.row0, self.timing.line)}
+    if self.changed:
+      out['rows_changed'] = self.changed
+    if self._checked:
+      out['check_ms'] = _mid(self._checked)
     if self._lead:
       out['done_before_publish_ms'] = _mid(self._lead)
+    dbg = {}
+    for key, values in self._dbg.items():
+      values = list(values)
+      if key in ('no_plan',):
+        dbg[key] = len(values)
+      elif values:
+        v = np.array(values, dtype=np.float64) / 1e6
+        dbg[key] = (len(v), round(float(np.percentile(v, 10)), 1), round(float(np.median(v)), 1), round(float(np.percentile(v, 90)), 1))
+    out['dbg_ms_n_p10_p50_p90'] = dbg
+    out['dbg_rows'] = getattr(self, '_rows', None)
     frames = {}
     for outcome, pairs in self._frames.items():
       pairs = list(pairs)   # a copy: the frame loop appends as this thread reads
@@ -617,9 +791,32 @@ class _Ahead:
     """Why `early`, made from the right buffers, is still not this frame's."""
     raise NotImplementedError
 
-  def _recheck_rows(self, early) -> None:
-    """Read again what `early` was made from; RowsChanged if it changed."""
+  def _rows_changed(self, early) -> str | None:
+    """Read again what `early` was made from: None if it is what was read,
+    else what changed, for the log."""
     raise NotImplementedError
+
+  def _changed_where(self, early, cam: int, top: int, bottom: int, read_at: int, was: np.ndarray, now_: np.ndarray,
+                     sampled: int) -> str:
+    """For the log: which rows of a frame changed after they were read, where
+    the first changed byte is, and when they were read against when they
+    landed by the published frame's stamp."""
+    stream = (self.cameras.main, self.cameras.extra)[cam]
+    diff = np.flatnonzero(was != now_)
+    first = int(diff[0])
+    per_row = len(COLUMNS) * SAMPLE
+    if first < sampled:
+      where = f'row {int(stream.sample_rows[-(-top // SAMPLE_EVERY) + first // per_row])}'
+    elif first < sampled + stream.width:
+      where = 'the last Y row'
+    else:
+      where = 'the last UV row'
+    published = stream.last
+    lead = (read_at - self.timing.landed(published.sof, bottom)) / 1e6 if self.timing is not None and published else float('nan')
+    since = (now() - published.sof) / 1e6 if published else float('nan')
+    return (f"frame {early.frame_id}: {('main', 'extra')[cam]} rows {top}-{bottom} changed after they were read "
+            f"({len(diff)} of {len(was)} bytes, first at {where}; read {lead:+.2f} ms from their landing by the "
+            f"published stamp, checked {since:.1f} ms after it)")
 
   def _idle(self, planned) -> None:
     """What need not be on time, as the frame loop waits for a reply."""
@@ -644,29 +841,22 @@ class _Ahead:
           _below(self._loop_sched)
         # a plan comes as the frame loop puts a frame on the link and waits
         # for its reply: what need not be on time is done here, now
-        self._recheck()
         self._report()
         self._idle(planned)
         if self.timing is not None:
-          self._work(planned)
+          try:
+            self._work(planned)
+          finally:
+            done = getattr(planned, 'done', None)
+            if done is not None:
+              done.set()
         elif self._calibration.done:
           self._fit()
         else:
           self._calibrate(planned)
     except Exception as error:
       self._off = f'{type(error).__name__}: {error}'
-      if isinstance(error, RowsChanged):
-        _distrusted[self._sensor] = self._off
       self._log.exception("jetlink: %s", self._stopped)
-
-  def _recheck(self) -> None:
-    """The last frame used early, now published: its rows again, against
-    what was read. A difference means rows were read before they were
-    written, whatever the timing said, and nothing early is trusted again."""
-    with self._lock:
-      early, self._check = self._check, None
-    if early is not None:
-      self._recheck_rows(early)
 
   def _report(self) -> None:
     """How many frames went ahead, to the log every minute of them."""
@@ -679,8 +869,10 @@ class _Ahead:
   def _calibrate(self, planned) -> None:
     cal, stream, frame = self._calibration, self.cameras.main, planned.main
     before = stream.sample(frame.idx)
-    sleep_until(frame.sof + cal.offset())
+    target = frame.sof + cal.offset()
+    sleep_until(target)
     at = now()
+    cal.lateness.append((at - target) / 1e6)
     cal.add(at - frame.sof, before, stream.sample(frame.idx), stream.sample_rows)
 
   def _fit(self) -> None:
@@ -697,7 +889,7 @@ class AheadWarp(_Ahead):
   thread of modeld's, and sends the result ahead. A frame is used only if its
   transforms are the ones it was warped under and it was read after its rows
   landed, by the published frame's own stamp; its rows are read again after
-  the publish, and a difference turns it off."""
+  the publish, before it is used, and a frame whose rows changed goes whole."""
 
   def __init__(self, cameras: Cameras, warp, client, model_size: tuple[int, int], log,
                margin_ns: int = WARP_MARGIN_NS, timing: RowTiming | None = None):
@@ -745,13 +937,17 @@ class AheadWarp(_Ahead):
   def _stale(self, early: Early, transforms) -> str | None:
     if not (np.array_equal(transforms['img'], early.transforms[0]) and np.array_equal(transforms['big_img'], early.transforms[1])):
       return 'transform changed'
-    for stream, (_, bottom) in zip((self.cameras.main, self.cameras.extra), early.rows, strict=True):
+    for cam, (stream, (_, bottom)) in enumerate(zip((self.cameras.main, self.cameras.extra), early.rows, strict=True)):
+      read_at = early.read_at if early.read_ats is None else early.read_ats[cam]
       # by the published frame's own stamp, not the predicted one
-      if early.read_at < self.timing.landed(stream.last.sof, bottom) + LANDED_GUARD_NS:
+      if read_at < self.timing.landed(stream.last.sof, bottom) + LANDED_GUARD_NS:
         # The stamp is not always the frame's start (PHASE_STAMPS). What was
         # read is: the frame is published now, so the same warp of it is
         # either the image the host has or it is not
-        return None if self._same_image(early) else 'read before its rows landed'
+        if not self._same_image(early):
+          return 'read before its rows landed'
+        early.image_checked = True
+        return None
     return None
 
   def _same_image(self, early: Early) -> bool:
@@ -819,13 +1015,18 @@ class AheadWarp(_Ahead):
 
   # -- the thread -----------------------------------------------------------
 
-  def _recheck_rows(self, early: Early) -> None:
+  def _rows_changed(self, early: Early) -> str | None:
     if early.samples is None:
-      return
+      return 'nothing read to check'
     cams = self.cameras
-    for stream, made, (top, bottom), was in zip((cams.main, cams.extra), (early.main, early.extra), early.rows, early.samples, strict=True):
-      if not np.array_equal(stream.check(made.idx, top, bottom), was):
-        raise RowsChanged(f'frame {early.frame_id}: rows {top}-{bottom} changed after they were read')
+    for cam, (stream, made, (top, bottom), was) in enumerate(zip((cams.main, cams.extra), (early.main, early.extra),
+                                                                  early.rows, early.samples, strict=True)):
+      again = stream.check(made.idx, top, bottom)
+      if not np.array_equal(again, was):
+        read_at = early.read_at if early.read_ats is None else early.read_ats[cam]
+        sampled = len(was) - 2 * stream.width
+        return self._changed_where(early, cam, top, bottom, read_at, was, again, sampled)
+    return None
 
   def _idle(self, planned: Early) -> None:
     """Passes of learning the warp as a table for the planned transforms,
@@ -871,7 +1072,8 @@ class AheadWarp(_Ahead):
           # output, so it waits for the next plan.
           return False
         started = now()
-        done = table.step()
+        with GPU:
+          done = table.step()
         longest = max(longest, now() - started)
       if done:
         return True
@@ -880,13 +1082,20 @@ class AheadWarp(_Ahead):
     return False
 
   def _work(self, planned: Early) -> None:
+    if (planned.table is not None and planned.table.ready and self._gathered is not None
+        and getattr(self.client, 'ahead_split', False)):
+      self._work_by_camera(planned)
+      return
     cams = self.cameras
     ready = self._rows_due(planned)
+    self._dbg['due'].append(ready - planned.main.sof)
     sleep_until(ready + self.margin, SPIN_NS)
     with self._lock:
       if self._stop or self._off is not None or planned.frame_id <= self._passed:
+        self._dbg['skip_passed'].append(now() - planned.main.sof)
         return   # the frame loop already has this frame: it warps it itself
       planned.read_at = now()
+      self._dbg['read'].append(planned.read_at - planned.main.sof)
       samples = []
       for stream, frame, (top, bottom) in zip((cams.main, cams.extra), (planned.main, planned.extra), planned.rows, strict=True):
         samples.append(stream.check(frame.idx, top, bottom))   # freshens the rows the warp reads, too
@@ -899,19 +1108,77 @@ class AheadWarp(_Ahead):
       else:
         frames = (cams.main.addr[planned.main.idx], cams.extra.addr[planned.extra.idx])
         rows_only = getattr(self.warp, 'start_rows', None)
-        if rows_only is not None:
-          # only the rows the crop reads: the rest of the buffer is the last frame's
-          rows_only(*frames, *planned.transforms,
-                    [stream.rows_range(top, bottom) for stream, (top, bottom) in zip((cams.main, cams.extra), planned.rows, strict=True)])
-        else:
-          self.warp.start(*frames, *planned.transforms)
-        self.warp.wait()
+        with GPU:
+          if rows_only is not None:
+            # only the rows the crop reads: the rest of the buffer is the last frame's
+            rows_only(*frames, *planned.transforms,
+                      [stream.rows_range(top, bottom) for stream, (top, bottom) in zip((cams.main, cams.extra), planned.rows, strict=True)])
+          else:
+            self.warp.start(*frames, *planned.transforms)
+          self.warp.wait()
         warped = self.warp.output
       # no waiting for a host that is behind: the frame then goes whole
       planned.sent = self.client.send_frame_part(planned.frame_id, len(memoryview(warped).cast('B')), [(0, warped)], wait=False)
       if self.verify:
         planned.output = bytes(warped)
       planned.done_at = now()
+      self._dbg['done'].append(planned.done_at - planned.main.sof)
+      self._took.append(planned.done_at - planned.read_at)
+      self._early = planned
+
+  def _work_by_camera(self, planned: Early) -> None:
+    """The frame a camera at a time, by lookup: each camera's half is warped
+    and sent as soon as that camera's rows are in, the one whose crop ends
+    higher first. Over Wi-Fi, where each half goes compressed: the wide
+    camera's crop is in ~6 ms before the main one's on a comma four, and one
+    pass for both, begun when the later is in, ended as modeld took the frame
+    up (2026-12-12: 30% of frames in time). The frame is the host's only once
+    both halves went; the frame loop finds it early only then."""
+    cams = self.cameras
+    streams, frames = (cams.main, cams.extra), (planned.main, planned.extra)
+    due = [self.timing.landed(frame.sof, bottom) for frame, (_, bottom) in zip(frames, planned.rows, strict=True)]
+    self._dbg['due'].append(max(due) - planned.main.sof)
+    half = self._gathered.shape[1]
+    total = 2 * half
+    read_ats, samples = [0, 0], [None, None]
+    sent = True
+    for n, cam in enumerate(sorted(range(2), key=lambda c: due[c])):
+      sleep_until(due[cam] + self.margin, SPIN_NS)
+      if planned.give_up and now() > planned.give_up:
+        # the frame loop no longer waits for it: it goes whole
+        self._dbg['too_late'].append(now() - planned.main.sof)
+        return
+      with self._lock:
+        if self._stop or self._off is not None or planned.frame_id <= self._passed:
+          self._dbg['skip_second' if n else 'skip_passed'].append(now() - planned.main.sof)
+          return   # the frame loop already has this frame: it warps it itself
+        read_ats[cam] = now()
+        if n == 0:
+          self._dbg['read'].append(read_ats[cam] - planned.main.sof)
+        top, bottom = planned.rows[cam]
+        stream, frame = streams[cam], frames[cam]
+        samples[cam] = stream.check(frame.idx, top, bottom)   # freshens the rows the lookup reads, too
+        planned.table.take_one(cam, stream.views[frame.idx], self._gathered[cam])
+        # no waiting for a host that is behind: the frame then goes whole.
+        # The first half starts the frame over on the host
+        if not self.client.send_frame_part(planned.frame_id, total, [(cam * half, self._gathered[cam])], wait=False, restart=n == 0):
+          sent = False
+          break
+        self._dbg['sent_second' if n else 'sent_first'].append(now() - planned.main.sof)
+    with self._lock:
+      if self._stop or self._off is not None or planned.frame_id <= self._passed:
+        self._dbg['skip_passed'].append(now() - planned.main.sof)
+        return
+      planned.read_ats = (read_ats[0], read_ats[1])
+      planned.read_at = min(t for t in read_ats if t) if any(read_ats) else 0
+      planned.samples = tuple(samples) if sent else None
+      planned.image = self._gathered
+      planned.sent = sent
+      self.by_lookup += 1
+      if self.verify:
+        planned.output = bytes(self._gathered)
+      planned.done_at = now()
+      self._dbg['done'].append(planned.done_at - planned.main.sof)
       self._took.append(planned.done_at - planned.read_at)
       self._early = planned
 
@@ -965,9 +1232,9 @@ class AheadFrame(_Ahead):
 
   The frame loop's side is _Ahead's, with whole() for a frame that goes the
   old way. A frame is used only if every band was read after its rows landed
-  by the published frame's own start-of-frame stamp. Every band's rows are
-  read again after the publish and compared; a difference turns it off. The
-  bands go straight from camera memory to the kernel.
+  by the published frame's own start-of-frame stamp, and every band's rows,
+  read again when modeld brings the frame, are what was read. The bands go
+  straight from camera memory to the kernel.
   """
   _thread_name = 'jetlink-ahead-frame'
   _went = 'streamed'
@@ -1029,12 +1296,14 @@ class AheadFrame(_Ahead):
 
   # -- the thread -----------------------------------------------------------
 
-  def _recheck_rows(self, early: EarlyFrame) -> None:
+  def _rows_changed(self, early: EarlyFrame) -> str | None:
     cams = self.cameras
-    for (top, bottom), was in zip(self.bands, early.samples, strict=True):
-      for stream, made, sampled in zip((cams.main, cams.extra), (early.main, early.extra), was, strict=True):
-        if not np.array_equal(stream.sample(made.idx, top, bottom), sampled):
-          raise RowsChanged(f'frame {early.frame_id}: rows {top}-{bottom} changed after they were read')
+    for (top, bottom), (_, read_at), was in zip(self.bands, early.bands, early.samples, strict=True):
+      for cam, (stream, made, sampled) in enumerate(zip((cams.main, cams.extra), (early.main, early.extra), was, strict=True)):
+        again = stream.sample(made.idx, top, bottom)
+        if not np.array_equal(again, sampled):
+          return self._changed_where(early, cam, top, bottom, read_at, sampled.reshape(-1), again.reshape(-1), sampled.size)
+    return None
 
   def _work(self, planned: EarlyFrame) -> None:
     cams, timing = self.cameras, self.timing

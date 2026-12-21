@@ -8,8 +8,9 @@
   Run openpilot's large driving models on a computer connected to your comma.
 </p>
 
-**Jetlink is experimental.** It requires zoompilot's
-[`develop` branch](https://github.com/zoompilot/zoompilot/tree/develop).
+**Jetlink is experimental.** It requires a comma running an openpilot fork
+with Jetlink support: zoompilot's
+[`main` release](https://github.com/zoompilot/zoompilot/tree/main), or StarPilot.
 If the link drops or lags while engaged, the comma says **TAKE CONTROL** and
 stays engaged on the small model. Be ready to take over.
 
@@ -45,11 +46,11 @@ Choose your computer. Each guide covers installation and connecting the comma.
 
 <a href="docs/images/mac-demo.mp4"><img src="docs/images/mac-demo.webp" width="100%" alt="Jetlink for Mac: Use Model downloads and prepares a model, the comma connects over USB, and Status shows each frame against the 50 ms budget"></a>
 
-### iPhone and iPad (experimental)
+### iPhone and iPad: Jetpilot (experimental)
 
 Simulator demo.
 
-<a href="docs/images/iphone-demo.mp4"><img src="docs/images/iphone-demo.webp" width="100%" alt="Jetlink for iPhone, recorded in the iOS Simulator: Get downloads and prepares a model, the comma connects over USB, and Status shows each frame against the 50 ms budget, with timings modeled on an iPhone 17 Pro measurement"></a>
+<a href="docs/images/iphone-demo.mp4"><img src="docs/images/iphone-demo.webp" width="100%" alt="Jetpilot for iPhone, recorded in the iOS Simulator: Get downloads and prepares a model, the comma connects over USB, and Status shows each frame against the 50 ms budget, with timings modeled on an iPhone 17 Pro measurement"></a>
 
 <a href="https://testflight.apple.com/join/DAsYk5sP"><img src="docs/images/testflight-badge.svg" alt="Available on TestFlight" height="40"></a>
 

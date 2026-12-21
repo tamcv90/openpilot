@@ -1,5 +1,7 @@
 import Foundation
+import JetlinkKit
 import JetlinkORT
+import JetlinkServer
 import Observation
 
 /// The few things worth changing on a phone, kept in UserDefaults.
@@ -8,36 +10,124 @@ import Observation
 final class PhoneSettings {
   private let defaults: UserDefaults
 
-  /// The TCP port the server listens on while `developer` is on, where bench
-  /// tools such as `bench_link.py --host` reach the phone over Wi-Fi. Over
-  /// the cable the phone dials the comma instead.
+  /// The TCP port the server listens on while `listening`, where a comma with
+  /// Jetlink set to Wi-Fi, and bench tools such as `bench_link.py --host`,
+  /// reach the phone over Wi-Fi. Over the cable the phone dials the comma instead.
   var port: UInt16 {
     didSet { defaults.set(Int(port), forKey: Keys.port) }
   }
 
-  /// Developer settings shown, and the server listening on `port`. Off, the
-  /// phone only dials the comma, which is all driving needs. Seven taps on
-  /// the version turn it on or off.
+  /// Developer settings shown. Seven taps on the version turn it on or off.
   var developer: Bool {
     didSet { defaults.set(developer, forKey: Keys.developer) }
   }
 
-  /// The trunk on the Neural Engine and the rest on the GPU (14 ms a frame on an
-  /// iPhone 18 Pro; the whole model on the Neural Engine took 100 ms or failed),
-  /// or the whole model on the GPU for when something else holds the Neural Engine.
-  var device: OrtProfile {
+  /// Connect over Network (Wi-Fi, hotspot or LAN), a developer setting: the server listens on `port`
+  /// for a comma with Jetlink set to Wi-Fi, or a bench tool. Off by default,
+  /// since it listens on every network the phone is on.
+  var overWiFi: Bool {
+    didSet { defaults.set(overWiFi, forKey: Keys.overWiFi) }
+  }
+
+  /// Does the server listen on `port`? Only with Connect over Network on and the
+  /// developer settings shown; otherwise the phone only dials the comma over
+  /// the cable, which is all driving needs.
+  /// Not behind the developer taps: commas on a phone's hotspot need it, and
+  /// users lost it when it was hidden there.
+  var listening: Bool { overWiFi }
+
+  var phoneNetwork: PhoneNetwork {
+    didSet { defaults.set(phoneNetwork.rawValue, forKey: Keys.phoneNetwork) }
+  }
+
+  /// Compress Frames: the server offers to take each frame's image
+  /// compressed, which a comma that can then does. About 2.5 times fewer
+  /// bytes on the link for 5 ms of the comma's CPU a frame, what holds a big
+  /// model over a hotspot. On unless turned off; plain frames are taken either way.
+  /// A second thread polls the socket while a frame sent ahead runs its
+  /// vision trunk, to time the request's wait (ArrivalWatch). Off for an A/B.
+  var watchArrival: Bool {
+    didSet {
+      defaults.set(watchArrival, forKey: Keys.watchArrival)
+      ArrivalWatch.enabled = watchArrival
+    }
+  }
+
+  var compressFrames: Bool {
+    didSet { defaults.set(compressFrames, forKey: Keys.compressFrames) }
+  }
+  /// Over a LAN cable the comma sends frames plain unless this is on: the
+  /// link has the bandwidth, and plain frames cost neither end any CPU.
+  /// Frames go ahead over LAN either way. Read at each hello.
+  var compressOverLAN: Bool {
+    didSet { defaults.set(compressOverLAN, forKey: Keys.compressOverLAN) }
+  }
+  /// Over Wi-Fi, a comma sends each frame ahead of its request as it is
+  /// warped (compressed UDP datagrams), so the vision trunk runs before the
+  /// request comes. Off unless turned on; needs Compress Frames. A datagram
+  /// lost on the way is a held frame.
+  var framesAheadOverWiFi: Bool {
+    didSet { defaults.set(framesAheadOverWiFi, forKey: Keys.framesAheadOverWiFi) }
+  }
+
+  /// What runs the model. Automatic until one is chosen by hand.
+  var device: Processor {
     didSet { defaults.set(device.rawValue, forKey: Keys.device) }
   }
 
+  /// What Compare Processors found best for each model, by its sha256, as
+  /// the profile's name. Automatic runs a model on its entry, and on
+  /// `Processor.fallback` until it has one.
+  var automaticPicks: [String: String] {
+    didSet { defaults.set(automaticPicks, forKey: Keys.automaticPicks) }
+  }
+
+  /// The profile the server runs `sha256` on.
+  func profile(for sha256: String?) -> OrtProfile {
+    if let profile = device.profile { return profile }
+    return sha256.flatMap { automaticPicks[$0] }.flatMap(OrtProfile.init(rawValue:)) ?? Processor.fallback
+  }
+
   /// A small GPU job between frames so the GPU does not clock down in the gaps.
+  /// Off unless chosen: on an iPad Air (M1) with Light Speed 2 over 3,600
+  /// frames at 20 Hz it cost more than it saved, 159 frames over 46 ms and a
+  /// p99 of 49.4 ms with it on against none and 41.9 ms with it off.
   var keepGPUAwake: Bool {
     didSet { defaults.set(keepGPUAwake, forKey: Keys.keepGPUAwake) }
   }
 
   /// A CPU core kept busy between frames while the Neural Engine runs the
   /// model, so the next frame is not waiting on a core that went to sleep.
-  var keepCPUWarm: Bool {
-    didSet { defaults.set(keepCPUWarm, forKey: Keys.keepCPUWarm) }
+  /// The picker selects Off, Full, Before frame (with a lead) or Auto.
+  var cpuKeepWarmMode: CPUKeepWarmMode {
+    didSet {
+      defaults.set(cpuKeepWarmMode.rawValue, forKey: Keys.cpuKeepWarmMode)
+      applyCPUKeepWarm()
+    }
+  }
+
+  /// For Before frame: how early the warmer wakes before the frame is due.
+  var cpuKeepWarmLeadMs: Double {
+    didSet {
+      defaults.set(cpuKeepWarmLeadMs, forKey: Keys.cpuKeepWarmLeadMs)
+      applyCPUKeepWarm()
+    }
+  }
+  static let cpuKeepWarmLeads: [Double] = [5, 10, 15]
+
+  /// When the phone is hot, lower the keep-warm one level (or off when
+  /// critical) until it cools. Off by default.
+  var cpuKeepWarmBackOffWhenHot: Bool {
+    didSet {
+      defaults.set(cpuKeepWarmBackOffWhenHot, forKey: Keys.cpuKeepWarmBackOffWhenHot)
+      applyCPUKeepWarm()
+    }
+  }
+
+  private func applyCPUKeepWarm() {
+    CPUKeepWarm.configure(mode: cpuKeepWarmMode, beforeFrameLeadMs: cpuKeepWarmLeadMs,
+                          backOffWhenHot: cpuKeepWarmBackOffWhenHot)
+    CPUKeepWarm.observe(thermal: CPUKeepWarmThermal(ProcessInfo.processInfo.thermalState))
   }
 
   /// The screen stays on while Jetlink is open: iOS suspends an app whose
@@ -46,15 +136,94 @@ final class PhoneSettings {
     didSet { defaults.set(keepScreenOn, forKey: Keys.keepScreenOn) }
   }
 
+  /// Jetlink keeps serving while another app is in front or the phone is
+  /// locked, awake on silent audio (BackgroundRunner).
+  var runInBackground: Bool {
+    didSet { defaults.set(runInBackground, forKey: Keys.runInBackground) }
+  }
+
+  /// The Stop switch on Status: Jetpilot serves nothing, in front or behind,
+  /// and the comma uses its own model, until Start. Every launch begins
+  /// started (AppModel.launch).
+  var stopped: Bool {
+    didSet { defaults.set(stopped, forKey: Keys.stopped) }
+  }
+
+  /// A Live Activity on the Lock Screen and in the Dynamic Island while serving.
+  var liveActivity: Bool {
+    didSet { defaults.set(liveActivity, forKey: Keys.liveActivity) }
+  }
+
+  /// Driving Mode turns itself on once the comma has driven on the big model
+  /// for a while, and off again once it stops.
+  var autoDrivingMode: Bool {
+    didSet { defaults.set(autoDrivingMode, forKey: Keys.autoDrivingMode) }
+  }
+
+  /// Seconds of frames from a connected comma before Auto Dim turns the screen dark.
+  static let autoDimChoices = [10, 20, 30, 45, 60]
+  var autoDimSeconds: Int {
+    didSet { defaults.set(autoDimSeconds, forKey: Keys.autoDimSeconds) }
+  }
+
+  /// Sent in each HELLO_RESP: Auto lets the comma pick, Always answers a
+  /// frame with the one before (hold 80 ms), Off waits for it (46 ms).
+  /// Taken at the next hello.
+  var pipelineMode: PipelineMode {
+    didSet { defaults.set(pipelineMode.rawValue, forKey: Keys.pipelineMode) }
+  }
+
+  /// Trips older than ten days are removed by themselves.
+  var keepTripsTenDays: Bool {
+    didSet { defaults.set(keepTripsTenDays, forKey: Keys.keepTripsTenDays) }
+  }
+
   init(defaults: UserDefaults = .standard) {
     self.defaults = defaults
     let port = defaults.integer(forKey: Keys.port)
     self.port = port > 0 && port < 65_536 ? UInt16(port) : 5599
     self.developer = defaults.bool(forKey: Keys.developer)
-    self.device = defaults.string(forKey: Keys.device).flatMap(OrtProfile.init(rawValue:)) ?? .ane
-    self.keepGPUAwake = defaults.object(forKey: Keys.keepGPUAwake) as? Bool ?? true
-    self.keepCPUWarm = defaults.object(forKey: Keys.keepCPUWarm) as? Bool ?? true
+    self.overWiFi = defaults.bool(forKey: Keys.overWiFi)
+    self.phoneNetwork = defaults.string(forKey: Keys.phoneNetwork).flatMap(PhoneNetwork.init(rawValue:)) ?? .automatic
+    self.compressFrames = defaults.object(forKey: Keys.compressFrames) as? Bool ?? true
+    self.compressOverLAN = defaults.bool(forKey: Keys.compressOverLAN)
+    let watchArrival = defaults.object(forKey: Keys.watchArrival) as? Bool ?? true
+    self.watchArrival = watchArrival
+    ArrivalWatch.enabled = watchArrival
+    self.framesAheadOverWiFi = defaults.bool(forKey: Keys.framesAheadOverWiFi)
+    // A device stored before Automatic existed was chosen by hand, and stays.
+    self.device = defaults.string(forKey: Keys.device).flatMap(Processor.init(rawValue:)) ?? .automatic
+    self.automaticPicks = defaults.dictionary(forKey: Keys.automaticPicks) as? [String: String] ?? [:]
+    self.keepGPUAwake = defaults.object(forKey: Keys.keepGPUAwake) as? Bool ?? false
+    // Carry the two old switches over: Keep CPU Awake off -> Off; on with
+    // Only Before Each Frame off -> Full; keep explicit lead choices.
+    let oldKeep = defaults.object(forKey: Keys.keepCPUWarm) as? Bool
+    let oldLight = defaults.object(forKey: Keys.lightCPUWarm) as? Bool
+    let storedMode = defaults.string(forKey: Keys.cpuKeepWarmMode).flatMap(CPUKeepWarmMode.init(rawValue:))
+    let mode: CPUKeepWarmMode
+    if let storedMode {
+      mode = storedMode
+    } else if oldKeep == false {
+      mode = .off
+    } else if oldLight == false {
+      mode = .full
+    } else {
+      mode = oldLight == true || oldKeep == true ? .beforeFrame : .auto
+    }
+    self.cpuKeepWarmMode = mode
+    let storedLead = defaults.object(forKey: Keys.cpuKeepWarmLeadMs) as? Double
+    self.cpuKeepWarmLeadMs = storedLead.flatMap { PhoneSettings.cpuKeepWarmLeads.contains($0) ? $0 : nil } ?? 15
+    self.cpuKeepWarmBackOffWhenHot = defaults.bool(forKey: Keys.cpuKeepWarmBackOffWhenHot)
     self.keepScreenOn = defaults.object(forKey: Keys.keepScreenOn) as? Bool ?? true
+    self.runInBackground = defaults.object(forKey: Keys.runInBackground) as? Bool ?? true
+    self.liveActivity = defaults.object(forKey: Keys.liveActivity) as? Bool ?? true
+    self.autoDrivingMode = defaults.object(forKey: Keys.autoDrivingMode) as? Bool ?? true
+    let seconds = defaults.integer(forKey: Keys.autoDimSeconds)
+    self.autoDimSeconds = PhoneSettings.autoDimChoices.contains(seconds) ? seconds : 20
+    self.stopped = defaults.bool(forKey: Keys.stopped)
+    self.keepTripsTenDays = defaults.object(forKey: Keys.keepTripsTenDays) as? Bool ?? true
+    self.pipelineMode = PipelineMode.stored(mode: defaults.string(forKey: Keys.pipelineMode), toggle: defaults.object(forKey: Keys.pipelined) as? Bool)
+    applyCPUKeepWarm()
   }
 
   /// Where models and prepared engines live. Application Support, not Caches:
@@ -67,21 +236,98 @@ final class PhoneSettings {
   private enum Keys {
     static let port = "port"
     static let developer = "developer"
+    static let overWiFi = "overWiFi"
+    static let phoneNetwork = "phoneNetwork"
+    static let compressFrames = "compressFrames"
+    static let compressOverLAN = "compressOverLAN"
+    static let watchArrival = "watchArrival"
+    static let framesAheadOverWiFi = "framesAheadOverWiFi"
     static let device = "device"
+    static let automaticPicks = "automaticPicks"
     static let keepGPUAwake = "keepGPUAwake"
     static let keepCPUWarm = "keepCPUWarm"
+    static let lightCPUWarm = "lightCPUWarm"
+    static let cpuKeepWarmMode = "cpuKeepWarmMode"
+    static let cpuKeepWarmLeadMs = "cpuKeepWarmLeadMs"
+    static let cpuKeepWarmBackOffWhenHot = "cpuKeepWarmBackOffWhenHot"
     static let keepScreenOn = "keepScreenOn"
+    static let runInBackground = "runInBackground"
+    static let liveActivity = "liveActivity"
+    static let autoDrivingMode = "autoDrivingMode"
+    static let autoDimSeconds = "autoDimSeconds"
+    static let stopped = "stopped"
+    static let keepTripsTenDays = "keepTripsTenDays"
+    /// the earlier on/off toggle, read to carry it over
+    static let pipelined = "pipelined"
+    static let pipelineMode = "pipelineMode"
+  }
+}
+
+/// The Processor setting: Automatic, or one of the server's profiles by its
+/// own name, which is also what is stored.
+enum Processor: String, Hashable {
+  case automatic = "auto"
+  case aneBoth = "ane-both"
+  case ane
+  case coreml
+  case cpu
+
+  /// What Automatic runs a model on unless a comparison has picked another
+  /// for it: the Neural Engine alone, which draws the least power and heats
+  /// the device least (iPad Air M1, Light Speed 2: 25.1 ms median against
+  /// 32.2 with the GPU). Its policy runs in lower precision, and only a
+  /// comparison checks a model's outputs on it.
+  #if targetEnvironment(simulator)
+    // No Neural Engine there: the split it has always run, on the CPU.
+    static let fallback = OrtProfile.ane
+  #else
+    static let fallback = OrtProfile.aneBoth
+  #endif
+
+  /// The profile chosen by hand, or nil for Automatic.
+  var profile: OrtProfile? {
+    self == .automatic ? nil : OrtProfile(rawValue: rawValue)
+  }
+
+  var title: String {
+    profile?.title ?? "Automatic"
   }
 }
 
 extension OrtProfile {
+  /// How the Settings picker and the screens name each device.
   var title: String {
     switch self {
     case .ane: "Neural Engine + GPU"
-    case .coreml: "GPU"
+    case .aneBoth: "Neural Engine Only"
+    case .coreml: "GPU Only"
     case .cpu: "CPU"
     // the Mac's and Android's, never offered here
     case .aneWhole, .htp, .htpWhole, .gpu: rawValue
+    }
+  }
+}
+
+extension CPUKeepWarmMode {
+  /// The Settings picker and the diagnostics names.
+  var title: String {
+    switch self {
+    case .off: "Off"
+    case .full: "Full"
+    case .beforeFrame: "Before frame"
+    case .auto: "Auto"
+    }
+  }
+}
+
+extension CPUKeepWarmThermal {
+  init(_ state: ProcessInfo.ThermalState) {
+    switch state {
+    case .nominal: self = .nominal
+    case .fair: self = .fair
+    case .serious: self = .serious
+    case .critical: self = .critical
+    @unknown default: self = .unknown
     }
   }
 }

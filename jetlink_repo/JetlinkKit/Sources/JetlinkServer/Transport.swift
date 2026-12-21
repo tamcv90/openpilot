@@ -30,6 +30,8 @@ public struct Message {
   public let payload: UnsafeRawBufferPointer
   /// Did it come as datagrams (`FrameDatagrams`)? Only a frame does.
   public var viaDatagram = false
+  /// When its first byte was read off the link (uptime ns); 0 when not known.
+  public var firstByteAt: UInt64 = 0
 }
 
 /// Framing over a connected TCP socket, as `StreamTransport` and `TcpTransport`
@@ -127,10 +129,12 @@ public final class TCPTransport: @unchecked Sendable {
   private let polls = UnsafeMutablePointer<pollfd>.allocate(capacity: 2)
 
   /// A port and a new token for the comma to send frames to as datagrams,
-  /// or nil off the cable: only a phone's USB link is offered them. The
-  /// session's loop thread calls this, as it calls `recv()`.
-  public func offerDatagrams() -> (port: UInt16, token: UInt32)? {
-    guard medium == .usb || TCPTransport.datagramsAnyPeer else { return nil }
+  /// or nil off the cable unless `wifi`: a phone's USB link is offered them,
+  /// and its Wi-Fi when the person turned on "Send Frames Ahead over Wi-Fi"
+  /// (`ServerHooks.framesAheadOverWiFi`). The session's loop thread calls
+  /// this, as it calls `recv()`.
+  public func offerDatagrams(wifi: Bool) -> (port: UInt16, token: UInt32)? {
+    guard medium == .usb || wifi || TCPTransport.datagramsAnyPeer else { return nil }
     if datagrams == nil {
       guard let local = address(getsockname), let comma = address(getpeername),
         let made = FrameDatagrams(local: local, comma: comma)
@@ -140,6 +144,49 @@ public final class TCPTransport: @unchecked Sendable {
       polls[1] = pollfd(fd: made.fd, events: Int16(POLLIN), revents: 0)
     }
     return datagrams.map { ($0.port, $0.renew()) }
+  }
+
+  /// The stream's receive side now: bytes unread, the advertised window,
+  /// the buffer and the RTT. A few syscalls, so not every frame.
+  public var socketReceive: SocketReceive? {
+    var waiting: Int32 = 0
+    var size = socklen_t(MemoryLayout<Int32>.size)
+    #if canImport(Darwin)
+      _ = getsockopt(fd, SOL_SOCKET, SO_NREAD, &waiting, &size)
+    #else
+      _ = ioctl(fd, UInt(0x541B), &waiting)  // FIONREAD
+    #endif
+    var buffer: Int32 = 0
+    size = socklen_t(MemoryLayout<Int32>.size)
+    _ = getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buffer, &size)
+    var info = SocketReceive(waitingBytes: Int(waiting), windowBytes: -1, bufferBytes: Int(buffer), srttMs: -1)
+    #if canImport(Darwin)
+      var connection = tcp_connection_info()
+      var length = socklen_t(MemoryLayout<tcp_connection_info>.size)
+      if getsockopt(fd, Int32(IPPROTO_TCP), TCP_CONNECTION_INFO, &connection, &length) == 0 {
+        info.windowBytes = Int(connection.tcpi_rcv_wnd)
+        info.srttMs = Int(connection.tcpi_srtt)
+      }
+    #endif
+    return info
+  }
+
+  /// Bytes waiting on the stream or the datagram socket now: a poll that
+  /// does not wait. The session's loop thread only, as `recv()`.
+  var readable: Bool {
+    var fds = [pollfd(fd: fd, events: Int16(POLLIN), revents: 0)]
+    if let datagrams {
+      fds.append(pollfd(fd: datagrams.fd, events: Int16(POLLIN), revents: 0))
+    }
+    return poll(&fds, nfds_t(fds.count), 0) > 0
+  }
+
+  /// This end's IPv4 address, dotted: which of the phone's networks it is on.
+  var localIPv4: String? {
+    guard var local = address(getsockname) else { return nil }
+    var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+    guard inet_ntop(AF_INET, &local, &text, socklen_t(text.count)) != nil else { return nil }
+    return String(decoding: text.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
   }
 
   /// This connection's IPv4 address at one end: `getsockname` or `getpeername`.
@@ -359,6 +406,30 @@ public final class TCPListener: @unchecked Sendable {
     close()
   }
 
+  /// Why `accept` last returned nil: closed here, or the system took the
+  /// socket, so a log can say why the app stopped listening.
+  public var endReason: String? {
+    lock.lock()
+    defer { lock.unlock() }
+    return reasonEnded
+  }
+  private var reasonEnded: String?
+
+  private func ended<T>(_ reason: String) -> T? {
+    lock.lock()
+    reasonEnded = reason
+    lock.unlock()
+    return nil
+  }
+
+  static func pollFlags(_ revents: Int16) -> String {
+    var names: [String] = []
+    if revents & Int16(POLLERR) != 0 { names.append("POLLERR") }
+    if revents & Int16(POLLHUP) != 0 { names.append("POLLHUP") }
+    if revents & Int16(POLLNVAL) != 0 { names.append("POLLNVAL") }
+    return names.joined(separator: "|")
+  }
+
   /// The next client, or nil once the listener is closed. Blocks.
   public func accept() -> TCPTransport? {
     acceptConnection().map { TCPTransport(fd: $0.fd, peer: $0.peer) }
@@ -372,13 +443,15 @@ public final class TCPListener: @unchecked Sendable {
       lock.lock()
       let isClosed = closed
       lock.unlock()
-      if isClosed { return nil }
+      if isClosed { return ended("closed by the server") }
       var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
       let ready = poll(&poller, 1, 250)
-      if ready < 0 && errno != EINTR { return nil }
+      if ready < 0 && errno != EINTR { return ended("poll failed: \(String(cString: strerror(errno)))") }
       if ready <= 0 { continue }
       // iOS reclaims a suspended app's listening sockets; this one is gone.
-      if poller.revents & Int16(POLLERR | POLLHUP | POLLNVAL) != 0 { return nil }
+      if poller.revents & Int16(POLLERR | POLLHUP | POLLNVAL) != 0 {
+        return ended("the system took the socket (poll \(TCPListener.pollFlags(poller.revents)))")
+      }
       var address = sockaddr_storage()
       var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
       // Under the lock, and only while open: a `close` during the poll frees
@@ -387,7 +460,7 @@ public final class TCPListener: @unchecked Sendable {
       lock.lock()
       if closed {
         lock.unlock()
-        return nil
+        return ended("closed by the server")
       }
       let client = withUnsafeMutablePointer(to: &address) {
         $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Sys.accept(fd, $0, &length) }
@@ -396,7 +469,7 @@ public final class TCPListener: @unchecked Sendable {
       lock.unlock()
       if client < 0 {
         if failure == EINTR || failure == ECONNABORTED || failure == EAGAIN || failure == EWOULDBLOCK { continue }
-        return nil
+        return ended("accept failed: \(String(cString: strerror(failure)))")
       }
       // BSD hands the listener's O_NONBLOCK on to what it accepts.
       _ = fcntl(client, F_SETFL, fcntl(client, F_GETFL) & ~O_NONBLOCK)
@@ -485,6 +558,9 @@ package enum Sys {
     #if canImport(Darwin)
       // Linux has no such option; `writev` and `sendFlags` say MSG_NOSIGNAL there.
       set(fd, SOL_SOCKET, SO_NOSIGPIPE, 1)
+      // interactive video: Wi-Fi sends it in its video queue, and iOS keeps the
+      // radio from saving power on it as on bulk data, with the screen locked too
+      set(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, NET_SERVICE_TYPE_VI)
     #endif
     set(fd, SOL_SOCKET, SO_KEEPALIVE, 1)
     set(fd, Int32(IPPROTO_TCP), keepIdle, keepalive.idle)

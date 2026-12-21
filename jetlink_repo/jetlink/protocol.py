@@ -62,7 +62,8 @@ _header = struct.Struct(HEADER_FMT)
 
 class Msg(IntEnum):
   HELLO_REQ = 1        # {} -> server describes itself
-  HELLO_RESP = 2       # json: server caps, loaded engine, shapes
+  HELLO_RESP = 2       # json: server caps, loaded engine, shapes; `pipeline` (bool, optional): the
+                       # phone's own say on pipelining, which decides over the comma's setting
   ENGINE_REQ = 3       # json: {sha256, nbytes, frame_skip} -> make this model ready
   ENGINE_RESP = 4      # json: {state: ready|need_upload|building|failed, spec when ready, ...}
   UPLOAD_CHUNK = 5     # u64 offset + bytes
@@ -88,6 +89,13 @@ class Msg(IntEnum):
                        # Flag.FRAME_PRELOADED and no image
   FRAME_SUM = 21       # debug: sums over the frame as the server staged it
   FRAME_SUM_RESP = 22  # s1, s2, bytes staged (u64 each)
+  HOLD_STATUS = 23     # json, client -> server, no reply, about once a second: how near the comma is to
+                       # handing the large model back, as the comma measures it (model_state.hold_status).
+                       # An older server answers ERROR unknown_message; the client then stops sending it
+  COMMAND = 24          # json, server -> client, no reply: {id, cmd, ...} the phone's driver asks the comma
+                       # for, e.g. {"id": 7, "cmd": "set_speed", "kph": 50}. Only the newest id counts.
+                       # Its outcome goes back in HOLD_STATUS 'cmd': {id, result}. An older client
+                       # discards it as a stale message, so no result means not supported
 
 
 # Why a client stops using the link, LEAVE's json 'reason' (JetlinkClient.leave);
@@ -138,6 +146,11 @@ DATAGRAM_HEADER_FMT = '<IIIII'
 DATAGRAM_HEADER_SIZE = struct.calcsize(DATAGRAM_HEADER_FMT)
 # UDP carries 65507 bytes at most; equal pieces of up to this, 7 for a big model's frame
 DATAGRAM_PAYLOAD = 65000
+# Over Wi-Fi a datagram the size of one Wi-Fi frame: a 65 KB one goes as ~45 IP
+# fragments, and a router or a radio that loses one fragment loses all of it (on
+# a home network not one frame of 300 came through). 1500 MTU - 20 IP - 8 UDP
+# - the 20 byte header leaves 1452; 1400 leaves room for a tunnel's header.
+DATAGRAM_PAYLOAD_WIFI = 1400
 _datagram_header = struct.Struct(DATAGRAM_HEADER_FMT)
 
 
@@ -157,11 +170,11 @@ def unpack_datagram_header(buf) -> tuple[int, int, int, int]:
   return token, seq, offset, total
 
 
-def datagram_pieces(total: int) -> tuple[tuple[int, int], ...]:
+def datagram_pieces(total: int, payload: int | None = None) -> tuple[tuple[int, int], ...]:
   """(offset, size) of each datagram for a message of `total` bytes: as few as
-  DATAGRAM_PAYLOAD allows, equal to within a byte. The same every frame of a
-  model, so kept."""
-  return _pieces(total, DATAGRAM_PAYLOAD)
+  `payload` (DATAGRAM_PAYLOAD by default) allows, equal to within a byte. The
+  same every frame of a model, so kept."""
+  return _pieces(total, payload or DATAGRAM_PAYLOAD)
 
 
 @functools.lru_cache(maxsize=8)
@@ -202,14 +215,22 @@ FRAME_PART_MAX_PIECES = 64
 # not count, the frame starts over with this part (a frame partly streamed and
 # then sent whole).
 FRAME_PART_RESTART = 1
+# COMPRESSED: each piece is encoded on its own: u32 its plain bytes, then
+# those bytes (whole rows) in codec.CODEC's encoding; a piece's length is
+# all of that, its offset where the plain bytes go. `total` is the frame's
+# plain bytes, as ever. Only to a server that lists the codec in HELLO_RESP's
+# `frame_part_codecs`: over Wi-Fi a frame ahead goes as its 160 KB encoding,
+# not its 393 KB, a camera's half at a time as each camera's rows land.
+FRAME_PART_COMPRESSED = 2
 
 
-def pack_frame_part(frame_id: int, total: int, pieces, restart: bool = False) -> bytes:
+def pack_frame_part(frame_id: int, total: int, pieces, restart: bool = False, compressed: bool = False) -> bytes:
   """FRAME_PART's head for `pieces`, (offset, length) each, of a frame of
   `total` bytes in all its parts."""
   if len(pieces) > FRAME_PART_MAX_PIECES:
     raise ProtocolError(f"a FRAME_PART carries at most {FRAME_PART_MAX_PIECES} pieces, not {len(pieces)}")
-  return (_frame_part.pack(frame_id, total, len(pieces), FRAME_PART_RESTART if restart else 0)
+  flags = (FRAME_PART_RESTART if restart else 0) | (FRAME_PART_COMPRESSED if compressed else 0)
+  return (_frame_part.pack(frame_id, total, len(pieces), flags)
           + b''.join(_frame_piece.pack(o, n) for o, n in pieces))
 
 

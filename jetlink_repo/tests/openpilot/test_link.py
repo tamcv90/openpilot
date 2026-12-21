@@ -24,6 +24,64 @@ from jetlink.openpilot import link
 from tests.openpilot.fakes import OpenpilotTest, RecordingLog
 
 
+class TestLanSnapshot(unittest.TestCase):
+  def test_usb_interface_is_a_symlink_and_the_parent_hub_can_be_faster(self):
+    with tempfile.TemporaryDirectory() as root:
+      net = Path(root) / 'eth0'
+      net.mkdir()
+      hub = Path(root) / 'hub'
+      adapter = hub / 'adapter'
+      interface = adapter / '1-1:1.0'
+      interface.mkdir(parents=True)
+      (net / 'device').symlink_to(interface)
+      (hub / 'speed').write_text('5000')
+      (adapter / 'speed').write_text('480\n')
+      (net / 'speed').write_text('1000\n')
+      (net / 'duplex').write_text('Full\n')
+      self.assertEqual(link.lan_snapshot(net), {'iface': 'eth0', 'mbps': 1000, 'usb_mbps': 480, 'duplex': 'full'})
+      (adapter / 'speed').unlink()
+      (net / 'speed').write_text('-1')
+      (net / 'duplex').write_text('unknown')
+      self.assertEqual(link.lan_snapshot(net), {'iface': 'eth0'})
+      (net / 'device').unlink()
+      self.assertEqual(link.lan_snapshot(net), {'iface': 'eth0'})
+
+
+class RetryingTheLan(OpenpilotTest):
+  """The phone's lan_retry: parked only, LAN only, one at a time."""
+
+  def setUp(self):
+    super().setUp()
+    self.parked = True
+    self.link = link.Link(self.op.log, parked=lambda: self.parked)
+    self.link.iface = 'eth0'
+
+  def test_it_refuses_while_the_car_is_not_parked(self):
+    self.parked = False
+    self.assertEqual(self.link.retry_lan(), 'rejected:not_parked')
+
+  def test_it_refuses_a_link_that_is_not_a_lan_adapter(self):
+    self.link.iface = 'wlan0'
+    self.assertEqual(self.link.retry_lan(), 'rejected:not_lan')
+    self.link.iface = ''
+    self.assertEqual(self.link.retry_lan(), 'rejected:not_lan')
+
+  def test_it_starts_one_retry_at_a_time(self):
+    with mock.patch.object(link.threading, 'Thread') as thread:
+      self.assertEqual(self.link.retry_lan(), 'retrying')
+      self.assertEqual(self.link.retry_lan(), 'rejected:busy')
+    thread.return_value.start.assert_called_once()
+
+  def test_the_retry_runs_ethtool_and_watches_for_1000(self):
+    self.link._retrying_lan = True
+    with mock.patch.object(link, 'lan_snapshot', return_value={'iface': 'eth0', 'mbps': 1000}) as snapshot, \
+         mock.patch('jetlink.comma.root.run', return_value=True) as run:
+      self.link._retry_lan()
+    run.assert_called_once_with('lan', 'retry', 'eth0', timeout=link.LAN_RETRY_TIMEOUT)
+    assert snapshot.call_count == 2, snapshot.call_args_list
+    assert not self.link._retrying_lan
+
+
 class FakeClock:
   """monotonic and sleep, so a 45 s wait costs no wall clock."""
 
@@ -58,8 +116,8 @@ class HoldingTheLink(ClockedTest):
   """A link the attempt could not use stays open for the next one.
 
   Closing it unbinds the UDC, and while a Jetson boots the join loop asks
-  again every few seconds: that was an unplug every cycle, and one of them
-  landed on the enumeration.
+  again every few seconds: that would be an unplug every cycle, and one of
+  them can land on the enumeration.
   """
 
   def setUp(self):
@@ -112,8 +170,60 @@ class HoldingTheLink(ClockedTest):
     assert self.op.log.has('error closing the link', 'exception')
 
 
+class DialingThePhone(OpenpilotTest):
+  """Over Wi-Fi modeld dials the phone itself: no lease, no gadget, no wait
+  for an enumeration."""
+
+  def setUp(self):
+    super().setUp()
+    import socket
+    self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    self.srv.bind(('127.0.0.1', 0))
+    self.srv.listen(1)
+    self.addCleanup(self.srv.close)
+    self.link = link.Link(self.op.log, dial=self.srv.getsockname())
+    self.addCleanup(self.link.close)
+
+  def test_the_phone_is_dialed_and_nothing_is_borrowed(self):
+    with mock.patch.object(lending, 'borrow') as borrow, mock.patch.object(gadget, 'wait_for_host') as wait:
+      client = link.connect_patiently(self.link)
+    conn, _ = self.srv.accept()
+    conn.close()
+    assert client is self.link.client
+    borrow.assert_not_called()
+    wait.assert_not_called()
+    assert self.link.loan is None
+    assert self.op.log.has('dialed the phone at 127.0.0.1')
+
+  def test_the_dial_is_bounded(self):
+    with mock.patch('socket.create_connection', side_effect=TimeoutError('timed out')) as dial, \
+         self.assertRaises(TimeoutError):
+      self.link.open()
+    assert dial.call_args.kwargs['timeout'] == link.DIAL_TIMEOUT
+    assert self.link.client is None
+
+  def test_a_dead_client_is_dialed_again(self):
+    first = self.link.open()
+    self.srv.accept()[0].close()
+    first.dead = True
+    with mock.patch.object(first, 'close'):
+      second = self.link.open()
+    self.srv.accept()[0].close()
+    assert second is not first
+
+  def test_a_lan_dial_attaches_a_live_rate_refresh(self):
+    port = self.srv.getsockname()[1]
+    with mock.patch('jetlink.openpilot.settings.wifi_dials', return_value=[('127.0.0.1', port, 'eth0')]), \
+         mock.patch.object(link, 'lan_snapshot', return_value={'iface': 'eth0', 'mbps': 1000}) as snapshot:
+      client = self.link.open()
+    self.srv.accept()[0].close()
+    assert self.link.iface == 'eth0' and client.lan
+    assert client.lan_refresh() == {'iface': 'eth0', 'mbps': 1000}
+    assert snapshot.call_count >= 1
+
+
 class BorrowingTheGadget(OpenpilotTest):
-  """modeld does not bring the gadget up any more.
+  """modeld does not bring the gadget up.
 
   jetlinkd holds ep0 and the bind for as long as the link is enabled, so the
   comma stays enumerated across the ignition edge; modeld asks for the endpoint
@@ -283,9 +393,8 @@ class PresentingEarly(OpenpilotTest):
 class BuildingOnroad(OpenpilotTest):
   """The picked model is built with the small model driving.
 
-  a provisioning run works offroad only, so a model picked in the driveway and
-  driven off on used to cost the whole drive: modeld would not even present
-  the gadget, and the panel said a device was on the USB port.
+  a provisioning run works offroad only, so without this a model picked in
+  the driveway and driven off on would cost the whole drive.
   """
 
   ENTRY = {'name': 'CTM v2', 'ref': 'f' * 40, 'oid': 'a' * 64, 'size': 766 << 20}
@@ -310,8 +419,33 @@ class BuildingOnroad(OpenpilotTest):
     assert self.op.log.has('CTM v2 is not built yet, building it with the small model driving')
     assert self.op.log.has(f"orin trt 10.3, engine ready, loaded {'a' * 16}")
 
+  def test_the_hello_carries_our_pick(self):
+    self.patch(self.parts.models, 'hello_pick', return_value={'ref': 'f' * 40, 'age_s': 5.0})
+    link.open_link(self.parts, self.link)
+    self.client.hello.assert_called_once_with(timeout=10.0, pick={'ref': 'f' * 40, 'age_s': 5.0})
+
+  def test_a_newer_pick_on_the_server_is_what_drives_and_is_ours_now(self):
+    # picked on the Jetson's web page while parked: it drives at the next join
+    theirs = {'name': 'Cinque Terre V3', 'ref': 'e' * 40, 'oid': 'e' * 64, 'size': 99}
+    self.parts.models.selected_model.side_effect = [dict(self.ENTRY), theirs]
+    adopt = self.patch(self.parts.models, 'adopt')
+    link.open_link(self.parts, self.link)
+    adopt.assert_called_once_with()
+    self.assertEqual(self.ensure.call_args.args[2:4], ('e' * 64, 99))
+    self.assertEqual(self.ensure.call_args.kwargs['ref'], 'e' * 40)
+
+  def test_only_the_jetson_is_asked_to_download_the_pick(self):
+    # the pick, when neither end has it, the Jetson fetches itself; a
+    # stand-in is a model it has
+    link.open_link(self.parts, self.link)
+    self.assertTrue(self.ensure.call_args.kwargs['fetch'])
+    self.patch(self.parts.spec, 'ready_spec', return_value=mock.Mock(sha256='b' * 64, nbytes=123))
+    self.patch(self.parts.models, 'name_for', return_value='Cinque Terre V3')
+    link.open_link(self.parts, self.link)
+    self.assertFalse(self.ensure.call_args.kwargs['fetch'])
+
   def test_the_last_model_built_drives_while_the_pick_is_not_ready(self):
-    # the user's choice (2026-10-06): not the small model. No upload and no
+    # by design, not the small model. No upload and no
     # build here: either would cost the model that is steering
     standin = mock.Mock(sha256='b' * 64, nbytes=123)
     self.patch(self.parts.spec, 'ready_spec', return_value=standin)
@@ -335,9 +469,9 @@ class BuildingOnroad(OpenpilotTest):
     self.parts.spec.ready_spec.return_value = record
 
   def test_the_model_the_server_has_loaded_drives_over_the_record(self):
-    # 2026-10-07: the comma picked BMRLNAP v6, the iPhone was serving Cinque
-    # Terre V3, and the comma's record named ResAction from another server;
-    # the iPhone was made to switch to ResAction
+    # the comma picked one model, the server has another loaded, and the
+    # comma's record names a third from another server: the server must not
+    # be made to switch to the record's
     size_for = self.patch(self.parts.models, 'size_for', return_value=99)
     self.patch(self.parts.models, 'name_for', return_value='Cinque Terre V3')
     self.hello(loaded='c' * 64, cached=['c' * 64, 'r' * 64])
@@ -373,6 +507,14 @@ class BuildingOnroad(OpenpilotTest):
     # ensure_engine waits minutes; the frame path must not inherit that
     client, _ = link.open_link(self.parts, self.link)
     assert client.deadline == link.INFERENCE_TIMEOUT
+
+  def test_over_wifi_the_frame_deadline_rides_out_a_quiet_phone(self):
+    # the hold rules publish the last plan meanwhile, and still hand back
+    # first at speed: 5 frames in a row, 250 ms
+    self.link.dial = ('172.20.10.1', 5599)
+    client, _ = link.open_link(self.parts, self.link)
+    assert client.deadline == link.WIFI_INFERENCE_TIMEOUT
+    assert link.INFERENCE_TIMEOUT < link.WIFI_INFERENCE_TIMEOUT < 0.5
 
   def test_the_join_thread_can_be_stopped_through_the_build(self):
     stop = object()
@@ -410,9 +552,10 @@ class BuildingOnroad(OpenpilotTest):
     link.open_link(self.parts, self.link)   # and nothing raised
 
   def test_bytes_neither_end_has_are_a_parked_job(self):
-    # Downloading a gigabyte is the one part of provisioning that needs the
-    # internet, and it is not something to start mid-drive. The link is fine:
-    # closing it cost a gadget bounce per retry for a whole drive (2026-10-06)
+    # A Jetson that could not download the pick itself leaves it to the
+    # comma, and a gigabyte on the comma is not something to start mid-drive.
+    # The link is fine: closing it would cost a gadget bounce per retry for
+    # the whole drive
     from jetlink.client import EngineMissing
     self.ensure.side_effect = EngineMissing('no engine')
     self.link.client = self.client

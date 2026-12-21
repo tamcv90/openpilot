@@ -13,19 +13,23 @@
   public struct HeadroomRing: View {
     let p99: Double
     let lineWidth: CGFloat
+    let holdMs: Double
+    let tightMs: Double
 
-    public init(p99: Double, lineWidth: CGFloat = 22) {
+    public init(p99: Double, lineWidth: CGFloat = 22, holdMs: Double = FrameBudgetView.holdMs, tightMs: Double = FrameBudgetView.tightMs) {
       self.p99 = p99
       self.lineWidth = lineWidth
+      self.holdMs = holdMs
+      self.tightMs = tightMs
     }
 
     /// The ring's share of a circle; the gap sits at the bottom.
     static let sweep = 0.75
 
     public var body: some View {
-      let room = FrameBudgetView.Room(headroomMs: FrameBudgetView.budgetMs - p99)
+      let room = FrameBudgetView.Room(headroomMs: holdMs - p99, tightMs: tightMs)
       let tint = room.tone.color
-      let fraction = min(max(p99 / FrameBudgetView.budgetMs, 0), 1)
+      let fraction = min(max(p99 / holdMs, 0), 1)
       ZStack {
         arc(to: HeadroomRing.sweep)
           .stroke(tint.opacity(0.22), style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
@@ -38,12 +42,16 @@
             style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
           )
           .animation(.smooth(duration: 0.6), value: fraction)
+          // a hold mark that changes mid-drive (Auto pipelining: 80 and 46 ms)
+          // eases over, colour and all, rather than flash
+          .animation(.smooth(duration: 0.8), value: holdMs)
         center(room: room)
-        Text("\(Int(FrameBudgetView.budgetMs)) ms")
+        Text("\(Int(holdMs)) ms")
           .font(.footnote.weight(.semibold))
           .foregroundStyle(.secondary)
           .frame(maxHeight: .infinity, alignment: .bottom)
       }
+      .animation(.smooth(duration: 0.8), value: room)
       .padding(lineWidth / 2)
       .aspectRatio(1, contentMode: .fit)
       .accessibilityElement(children: .ignore)
@@ -57,7 +65,7 @@
     }
 
     private func center(room: FrameBudgetView.Room) -> some View {
-      let headroom = FrameBudgetView.budgetMs - p99
+      let headroom = holdMs - p99
       return VStack(spacing: 4) {
         HStack(alignment: .firstTextBaseline, spacing: 4) {
           Text(abs(headroom).formatted(.number.precision(.fractionLength(1))))
@@ -78,7 +86,7 @@
     }
 
     private func accessibilityText(_ room: FrameBudgetView.Room) -> String {
-      "\(FrameBudgetView.headroomText(p99: p99)) of \(Int(FrameBudgetView.budgetMs)) milliseconds. \(room.title)."
+      "\(FrameBudgetView.headroomText(p99: p99, holdMs: holdMs)) of \(Int(holdMs)) milliseconds. \(room.title)."
     }
   }
 

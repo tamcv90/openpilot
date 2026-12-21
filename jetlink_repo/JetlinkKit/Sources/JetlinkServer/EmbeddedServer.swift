@@ -42,12 +42,12 @@ public final class EmbeddedServer: @unchecked Sendable {
   /// Stops serving and ends `events`. With `releasingEngine` the engine is
   /// let go at once, as when the app ends; without it the engine goes with
   /// the last reference to this server.
-  public func stop(releasingEngine: Bool) {
+  public func stop(releasingEngine: Bool, reason: String = "stopped") {
     controller.finish()
     if releasingEngine {
-      server.shutdown()
+      server.shutdown(reason: reason)
     } else {
-      server.stop()
+      server.stop(reason: reason)
     }
   }
 

@@ -26,6 +26,8 @@ final class Session: @unchecked Sendable {
   /// How the link is carried: the transport's view until the comma's hello
   /// says better.
   private(set) var medium: LinkMedium?
+  /// This end's address on a TCP link, for the link event.
+  private let local: String?
   /// The name the comma's hello gave, for the link event.
   private var helloName: String?
   /// Hears the link event when the session announces it (`first`), and
@@ -44,10 +46,18 @@ final class Session: @unchecked Sendable {
   /// the telemetry when asked for.
   private let parts: UnsafeMutablePointer<UnsafeRawBufferPointer>
   private static let maxParts = 4
+  /// A compressed frame's image, decoded here before staging, and what the
+  /// log says of such frames now and then.
+  private let decoder = FrameDecoder()
+  private var image: UnsafeMutableRawPointer?
+  private var imageCapacity = 0
+  private var codecStats = CodecStats()
+  private var codecLine: String?
 
   init(transport: any MessageLink, host: EngineHost) {
     self.transport = transport
     medium = transport.medium
+    local = transport.localAddress
     self.host = host
     outputCapacity = 18_452
     outputBuffer = .allocate(capacity: outputCapacity)
@@ -60,6 +70,7 @@ final class Session: @unchecked Sendable {
     outputBuffer.deallocate()
     responseHead.deallocate()
     parts.deallocate()
+    image?.deallocate()
   }
 
   var peer: String { transport.peer }
@@ -98,6 +109,19 @@ final class Session: @unchecked Sendable {
     try? respondEngine(0)
   }
 
+  /// A request for the comma (COMMAND), from any thread; the transport
+  /// serializes it with the replies.
+  func command(_ command: CarCommand) throws {
+    log.info("command \(command.id): set speed \(command.kph) km/h")
+    try sendJSON(.command, seq: command.id, command.json)
+  }
+
+  /// A LAN retry for the comma's Ethernet adapter, offroad only.
+  func command(_ command: LanRetryCommand) throws {
+    log.info("command \(command.id): retry the LAN link at 1000 Mbps")
+    try sendJSON(.command, seq: command.id, command.json)
+  }
+
   /// The connection is gone. The engine stays.
   func close() {
     host.lock.lock()
@@ -116,7 +140,7 @@ final class Session: @unchecked Sendable {
   // MARK: the loop
 
   var linkEvent: LinkEvent {
-    LinkEvent(state: .connected, detail: "", peer: peer, medium: medium?.rawValue, client: helloName)
+    LinkEvent(state: .connected, detail: "", peer: peer, medium: medium?.rawValue, client: helloName, local: local)
   }
 
   private func announce() {
@@ -133,6 +157,7 @@ final class Session: @unchecked Sendable {
       let message: Message
       do {
         message = try transport.recv()
+        receivedAt = DispatchTime.now().uptimeNanoseconds
         if !announced {
           // Over USB the first message is the hello: the link is announced
           // once, with what it says, rather than twice.
@@ -169,17 +194,20 @@ final class Session: @unchecked Sendable {
       return
     }
     if message.viaDatagram {
-      // Only frames come as datagrams, and those never repeat (FrameDatagrams
-      // drops a seq at or below the last it finished). Their seqs are left out
-      // of lastSeq: a TCP message sent before a frame can arrive after it.
-      guard type == .inferReq else { return }
-      try onInfer(message)
+      // Only frames come as datagrams, whole or as an image ahead and the
+      // request after it, and those never repeat (FrameDatagrams drops a seq
+      // at or below the last it finished). Their seqs are left out of
+      // lastSeq: a TCP message sent before a frame can arrive after it.
+      switch type {
+      case .inferReq: try onInfer(message)
+      case .framePart: onFramePart(message)
+      default: break
+      }
       return
     }
     if type == .helloReq {
       // A hello means "a new client process", answered whatever the seq says.
-      greet(message)
-      try onHello(message)
+      try onHello(message, client: greet(message))
       return
     }
     // Seqs never repeat on a connection, so anything at or below the last one
@@ -198,8 +226,127 @@ final class Session: @unchecked Sendable {
     case .stateReq: try onState(message)
     case .shutdownReq: try onShutdown(message)
     case .leave: onLeave(message)
+    case .holdStatus: onHoldStatus(message)
+    case .framePart: onFramePart(message)
+    case .frameSum: try onFrameSum(message)
     default: try error(message.seq, "unknown_message", "type \(message.msgType)")
     }
+  }
+
+  /// Whether a vision trunk that would not start ahead has been logged.
+  private var aheadFailed = false
+  /// When the loop read the message being handled (FrameTiming).
+  private var receivedAt: UInt64 = 0
+  /// The last INFER_REQ's first byte, for PhoneTiming's gap.
+  private var lastRequestAt: UInt64 = 0
+  /// The frame arriving ahead, timed, and the frames served, summed up in
+  /// the log every ten seconds. Measurement only.
+  private var aheadClock = AheadClock()
+  private lazy var arrivalWatch = ArrivalWatch { [transport] in transport.inputWaiting }
+  private var timing = FrameTiming()
+
+  /// The engine a frame of this session's goes to: the model it asked for,
+  /// and not while a benchmark has the inputs. Caller holds `host.lock`.
+  private func serving() -> Loaded? {
+    let (sha, skip) = wanted()
+    guard let loaded = host.loaded, loaded.sha256 == sha, loaded.spec.frameSkip == skip, !host.benchmarking else { return nil }
+    return loaded
+  }
+
+  /// FRAME_PART: stage the pieces where they go in the frame. No reply; a
+  /// piece that does not fit is logged, and the INFER_REQ then finds the
+  /// frame short and says BAD_SHAPE. Parts are a frame's, so they go only
+  /// where its INFER_REQ would.
+  private func onFramePart(_ message: Message) {
+    host.lock.lock()
+    defer { host.lock.unlock() }
+    guard let loaded = serving() else { return }
+    // A frame on its way is a client at work: the idle warm run would write
+    // zeros over it (EngineHost.warmIfIdle).
+    host.lastSeenAt = ProcessInfo.processInfo.systemUptime
+    stageParts(message.payload, loaded)
+  }
+
+  /// A FRAME_PART's body, staged. Caller holds `host.lock`. Which frame is
+  /// arriving and how much of it has come is the staging's to know
+  /// (`Arriving`), not the session's.
+  private func stageParts(_ payload: UnsafeRawBufferPointer, _ loaded: Loaded, fromRequest: Bool = false) {
+    guard let part = Wire.FramePart(payload) else { return }
+    if aheadClock.frameID != part.frameID || part.restart {
+      aheadClock = AheadClock(frameID: part.frameID, firstPieceAt: receivedAt)
+    }
+    if !fromRequest {
+      aheadClock.lastPieceAt = receivedAt
+    }
+    let staging = loaded.staging
+    staging.arriving.begin(frame: part.frameID, total: part.total, restart: part.restart)
+    let whole = staging.arriving.complete(part.frameID)
+    let broken = staging.arriving.broken
+    do {
+      if part.compressed {
+        // each piece encoded on its own behind its plain length: decoded
+        // here, then staged where it goes (a whole image, or a camera's half)
+        let layout = staging.layout
+        guard host.hooks.compressedFrames, part.total == layout.warpedBytes else {
+          throw HostError.failed("a compressed frame part this server does not take")
+        }
+        try part.pieces { offset, bytes, count in
+          guard count >= 4 else { throw HostError.failed("a compressed frame piece with no length") }
+          let plain = Int(UInt32(littleEndian: bytes.loadUnaligned(as: UInt32.self)))
+          guard plain > 0, offset >= 0, offset + plain <= layout.warpedBytes else {
+            throw HostError.failed("a compressed frame piece of \(plain) bytes at \(offset) is outside the frame")
+          }
+          let decodeStarted = DispatchTime.now().uptimeNanoseconds
+          let image = try decode(UnsafeRawBufferPointer(start: bytes + 4, count: count - 4), layout, count: plain)
+          aheadClock.decodeNs += DispatchTime.now().uptimeNanoseconds - decodeStarted
+          try staging.stage(part: image, offset: offset, count: plain)
+        }
+      } else {
+        try part.pieces { offset, bytes, count in try staging.stage(part: bytes, offset: offset, count: count) }
+      }
+    } catch {
+      // once a frame: every later piece of a broken frame is refused too
+      if !broken {
+        log.warning("frame \(part.frameID) will not complete: \(String(describing: error))")
+      }
+      return
+    }
+    // once, as the last byte lands: a part that brings nothing new starts nothing
+    guard !whole, staging.arriving.complete(part.frameID) else { return }
+    aheadClock.completedByRequest = fromRequest
+    aheadClock.trunkStarted = DispatchTime.now().uptimeNanoseconds
+    let watching = !fromRequest && ArrivalWatch.enabled
+    if watching { arrivalWatch.start() }
+    defer {
+      aheadClock.trunkEnded = DispatchTime.now().uptimeNanoseconds
+      let seen = watching ? arrivalWatch.stop() : nil
+      // a request (or anything) already on the socket as the trunk ends
+      aheadClock.waiting = !fromRequest && transport.inputWaiting
+      aheadClock.arrivedAt = seen ?? (aheadClock.waiting ? aheadClock.trunkEnded : nil)
+    }
+    do {
+      if try staging.frameStaged() {
+        trips.ahead += 1
+        aheadClock.trunkRan = true
+      }
+    } catch {
+      if !aheadFailed {
+        aheadFailed = true
+        log.warning("the vision trunk did not start ahead of its request: \(String(describing: error))")
+      }
+    }
+  }
+
+  private func onFrameSum(_ message: Message) throws {
+    host.lock.lock()
+    let sums = host.loaded?.staging.frameSum()
+    let staged = host.loaded?.staging.arriving.staged ?? 0
+    host.lock.unlock()
+    var out = [UInt64](repeating: 0, count: 3)
+    out[0] = (sums?.0 ?? 0).littleEndian
+    out[1] = (sums?.1 ?? 0).littleEndian
+    out[2] = UInt64(staged).littleEndian
+    try out.withUnsafeBytes { try send(.frameSumResp, seq: message.seq, parts: [$0]) }
   }
 
   private func wanted() -> (String?, Int?) {
@@ -231,7 +378,8 @@ final class Session: @unchecked Sendable {
     return true
   }
 
-  private func greet(_ message: Message) {
+  /// Starts the session over for the hello's client, which it returns.
+  private func greet(_ message: Message) -> [String: Any]? {
     let hello = Session.helloClient(message)
     if adopt(hello: hello), announced {
       onLink?(linkEvent, false)
@@ -251,12 +399,15 @@ final class Session: @unchecked Sendable {
     frames = 0
     host.lock.lock()
     host.loaded?.staging.newClient()
+    // frame ids start over with the client: an earlier one's parts are not this one's
+    host.loaded?.staging.arriving.clear()
     host.lastSeenAt = ProcessInfo.processInfo.systemUptime
     host.lock.unlock()
     log.info("hello from \(self.who) (seq \(message.seq))")
+    return hello
   }
 
-  private func onHello(_ message: Message) throws {
+  private func onHello(_ message: Message, client hello: [String: Any]?) throws {
     let (sha, skip) = wanted()
     var response: [String: Any] = [
       "protocol": Int(Wire.version),
@@ -268,13 +419,43 @@ final class Session: @unchecked Sendable {
       // 0 unless the host really suspends: the comma then holds the gadget
       // for the whole park instead of letting go for a box that never sleeps.
       "sleep_after": host.hooks.sleepAfter,
+      // The newer of this server's pick and the comma's; a comma whose own
+      // pick is older takes this one (PickStore).
+      "pick": PickStore.wire(host.picks.meet(hello?["pick"] as? [String: Any])),
+      // Whether a model neither end has is downloaded here when the comma asks:
+      // a comma parked without this server fetches a new pick itself only if not.
+      "fetches": host.fetcher?.canFetch ?? false,
+      // Frames may come in parts ahead of their request (FRAME_PART): a comma
+      // sends them only to a server that says so.
+      "frame_parts": true,
     ]
+    // The app's Pipelined setting: the comma takes it at this hello, over a
+    // cable and Wi-Fi alike; left out, its own setting stands.
+    if let pipeline = host.hooks.pipeline?() {
+      response["pipeline"] = pipeline.wire
+    }
+    // The image may come compressed (Flag.compressed): a comma compresses
+    // only for a server that lists the codec here.
+    if host.hooks.compressedFrames {
+      response["frame_codecs"] = [FrameDecoder.codec]
+      // and a frame ahead may come compressed (protocol.FRAME_PART_COMPRESSED)
+      response["frame_part_codecs"] = [FrameDecoder.codec]
+      // over Ethernet the comma compresses only if this says so
+      if let lan = host.hooks.compressOverLAN {
+        response["compress_lan"] = lan()
+      }
+    }
     for (key, value) in host.backend.describe() {
       response[key] = value
     }
     // Over a phone's cable, frames may come as datagrams: a new token each
     // hello, so pieces of the last session's frames count for nothing
-    if let offer = transport.offerDatagrams() {
+    // A LAN comma requests ordered FRAME_PART on this TCP stream. It needs
+    // neither a UDP socket nor the Wi-Fi compression/early-send switches.
+    let link = hello?["link"] as? [String: Any]
+    if transport is TCPTransport, link?["kind"] as? String == "tcp", link?["lan_ahead_tcp"] as? Bool == true {
+      response["lan_ahead_tcp"] = true
+    } else if let offer = transport.offerDatagrams(wifi: host.hooks.compressedFrames && host.hooks.framesAheadOverWiFi) {
       response["frame_port"] = Int(offer.port)
       response["frame_token"] = Int(offer.token)
     }
@@ -303,7 +484,7 @@ final class Session: @unchecked Sendable {
       return
     }
     let skip = (d["frame_skip"] as? NSNumber)?.intValue ?? ModelConstants.defaultFrameSkip
-    let request = try Request(sha256: sha, nbytes: nbytes, frameSkip: skip)
+    let request = try Request(sha256: sha, nbytes: nbytes, frameSkip: skip, fetch: (d["fetch"] as? Bool) ?? false, ref: d["ref"] as? String)
     self.request = request
     try sendJSON(.engineResp, seq: message.seq, host.request(request, session: self))
   }
@@ -368,14 +549,27 @@ final class Session: @unchecked Sendable {
   /// the write waits for the comma to read, and nothing else that needs the
   /// host (status, a build's progress, the control channel) should wait with it.
   private func onInfer(_ message: Message) throws {
-    let (sha, skip) = wanted()
+    let requestAt = receivedAt
+    let firstByteAt = message.firstByteAt > 0 && message.firstByteAt <= requestAt ? message.firstByteAt : requestAt
+    let gapUs: UInt32? =
+      lastRequestAt > 0 && firstByteAt > lastRequestAt && firstByteAt - lastRequestAt < UInt64(PhoneTiming.window * 1e9)
+      ? FrameTiming.us(lastRequestAt, firstByteAt) : nil
+    lastRequestAt = firstByteAt
     host.lock.lock()
-    guard let loaded = host.loaded, loaded.sha256 == sha, loaded.spec.frameSkip == skip, !host.benchmarking else {
+    let lockedAt = DispatchTime.now().uptimeNanoseconds
+    guard let loaded = serving() else {
       host.lock.unlock()
       try respond(message.seq, InferReply(status: .notReady))
       return
     }
-    let reply = infer(loaded, message)
+    guard let reply = infer(loaded, message) else {
+      // A frame that came as datagrams and is not all here: dropped, as one
+      // sent whole is when a piece of it is lost (FrameDatagrams). The comma
+      // never gets its reply and publishes its last output again.
+      host.lock.unlock()
+      trips.lost += 1
+      return
+    }
     host.lock.unlock()
 
     let state: Data? = reply.wantsState ? host.telemetry.json() : nil
@@ -394,6 +588,27 @@ final class Session: @unchecked Sendable {
     }
     guard reply.ran else { return }
     let sendUs = microseconds(since: sendStarted)
+    let sentAt = DispatchTime.now().uptimeNanoseconds
+    let preloaded = reply.preloaded && aheadClock.frameID == reply.frameID
+    let ahead = preloaded ? aheadClock.ahead(requestAt: requestAt) : nil
+    // the first byte read to the reply sent, in stages that add up
+    var latency = FrameStats.FrameLatency()
+    if preloaded {
+      (latency.piecesUs, latency.visionUs, latency.requestUs) = aheadClock.stages(requestAt: requestAt)
+    }
+    let arrivedAt = preloaded ? aheadClock.arrival(requestAt: requestAt) : requestAt
+    latency.queuedUs = FrameTiming.us(arrivedAt, requestAt)
+    latency.lockUs = FrameTiming.us(requestAt, lockedAt)
+    latency.modelUs = FrameTiming.us(lockedAt, sendStarted)
+    latency.sendUs = FrameTiming.us(sendStarted, sentAt)
+    timing.record(
+      FrameTiming.Frame(
+        lockWait: FrameTiming.ms(requestAt, lockedAt), served: FrameTiming.ms(requestAt, sentAt),
+        total: Double(reply.totalUs) / 1000, frame: Double(latency.frameUs) / 1000, ahead: ahead,
+        queued: Double(latency.queuedUs) / 1000, reply: Double(latency.replyUs) / 1000))
+    if let line = timing.line() {
+      log.info("\(line)")
+    }
     frames += 1
     trips.record(totalUs: reply.totalUs)
     if reply.totalUs > FrameStats.slowUs || sendUs > 10_000 {
@@ -401,7 +616,16 @@ final class Session: @unchecked Sendable {
         "slow frame \(reply.frameID): gpu \(Double(reply.gpuUs) / 1000) queue \(Double(reply.queueUs) / 1000) total \(Double(reply.totalUs) / 1000) send \(Double(sendUs) / 1000) ms"
       )
     }
-    host.frameStats.record(totalUs: reply.totalUs, gpuUs: reply.gpuUs, queueUs: reply.queueUs, sendUs: sendUs)
+    host.frameStats.record(totalUs: reply.totalUs, gpuUs: reply.gpuUs, queueUs: reply.queueUs, sendUs: sendUs, latency: latency)
+    host.phoneTiming.record(
+      PhoneTiming.Frame(
+        recvUs: FrameTiming.us(firstByteAt, requestAt), decodeUs: reply.queueUs, queueUs: latency.lockUs,
+        replyUs: reply.computedAt > 0 ? FrameTiming.us(reply.computedAt, sentAt) : latency.sendUs, gapUs: gapUs,
+        socket: transport.socketReceive))
+    if let line = codecLine {
+      codecLine = nil
+      log.info("\(line)")
+    }
   }
 
   /// What an INFER_RESP says; the outputs are in `outputBuffer`.
@@ -420,6 +644,10 @@ final class Session: @unchecked Sendable {
     var ran = false
     /// Why it failed, when it did.
     var failure: (any Error)?
+    /// The image came ahead in FRAME_PARTs (FrameTiming).
+    var preloaded = false
+    /// The model's run ended (uptime ns); 0 when it did not run.
+    var computedAt: UInt64 = 0
   }
 
   /// INFER_RESP: the head, the output buffer less hidden_state, and the
@@ -448,33 +676,77 @@ final class Session: @unchecked Sendable {
     }
   }
 
-  /// The frame itself: stage, run, read the output back. Caller holds `host.lock`.
-  private func infer(_ loaded: Loaded, _ message: Message) -> InferReply {
+  /// The frame itself: stage, run, read the output back. Caller holds
+  /// `host.lock`. Nil for a frame to say nothing about: a request that came
+  /// as a datagram for an image that did not all arrive.
+  private func infer(_ loaded: Loaded, _ message: Message) -> InferReply? {
     let started = DispatchTime.now().uptimeNanoseconds
     host.lastSeenAt = ProcessInfo.processInfo.systemUptime
     let layout = loaded.staging.layout
-    guard message.payload.count == layout.requestBytes else {
+    guard message.payload.count >= Wire.inferReqSize, let base = message.payload.baseAddress else {
+      return InferReply(status: .badShape)
+    }
+    let frameID = UInt32(littleEndian: base.loadUnaligned(as: UInt32.self))
+    let flags = Wire.Flag(rawValue: UInt32(littleEndian: base.loadUnaligned(fromByteOffset: 4, as: UInt32.self)))
+    let streamed = flags.contains(.framePreloaded)
+    let compressed = flags.contains(.compressed)
+    if compressed {
+      // offered or not, and never with an image that came in parts
+      guard host.hooks.compressedFrames, !streamed, message.payload.count > layout.requestBytes - layout.warpedBytes else {
+        return InferReply(frameID: frameID, status: .badShape)
+      }
+    }
+    let fixed = layout.requestBytes - (streamed ? layout.warpedBytes : 0)
+    guard compressed || message.payload.count == fixed || (streamed && message.payload.count >= fixed + Pinned.framePartSize) else {
       // The offsets below come from the spec, not the wire: a client on
       // another model would have its scalars read out of the image.
       return InferReply(status: .badShape)
     }
-    let base = message.payload.baseAddress!
-    let frameID = UInt32(littleEndian: base.loadUnaligned(as: UInt32.self))
-    let flags = Wire.Flag(rawValue: UInt32(littleEndian: base.loadUnaligned(fromByteOffset: 4, as: UInt32.self)))
+    if streamed {
+      if message.payload.count > fixed {
+        // the frame's last rows ride behind the request, as a FRAME_PART's body
+        stageParts(UnsafeRawBufferPointer(rebasing: message.payload[fixed...]), loaded, fromRequest: true)
+      }
+      // every byte of this frame, once, and nothing written over it since
+      guard loaded.staging.arriving.complete(frameID) else {
+        // over datagrams a piece can be lost on the way, and the frame with it
+        return message.viaDatagram ? nil : InferReply(frameID: frameID, status: .badShape)
+      }
+    }
     if flags.contains(.resetQueues) {
       loaded.staging.reset()
     }
     let warped = base + Wire.inferReqSize
+    // A compressed image is decoded into a buffer of this session's; the
+    // packed floats are the request's last bytes, after its encoding.
+    var compressedImage: UnsafeRawPointer?
+    let packedAfterImage = base + (message.payload.count - (layout.requestBytes - Wire.inferReqSize - layout.warpedBytes))
+    if compressed {
+      do {
+        compressedImage = try decode(UnsafeRawBufferPointer(start: warped, count: packedAfterImage - warped), layout)
+      } catch {
+        log.error("frame \(frameID) does not decode: \(String(describing: error))")
+        return InferReply(frameID: frameID, status: .badShape)
+      }
+    }
 
     var status = Wire.Status.ok
     var queueUs: UInt32 = 0
+    var computedAt: UInt64 = 0
     var failure: (any Error)?
     do {
       // The packed floats stay where they arrived: every cast and copy of
       // them reads unaligned, so they need no aligned copy first.
-      try loaded.staging.stage(warped: warped, packed: warped + layout.warpedBytes)
+      if streamed {
+        try loaded.staging.stage(packed: warped)
+      } else if let image = compressedImage {
+        try loaded.staging.stage(warped: image, packed: packedAfterImage)
+      } else {
+        try loaded.staging.stage(warped: warped, packed: warped + layout.warpedBytes)
+      }
       queueUs = microseconds(since: started)
       try loaded.engine.run()
+      computedAt = DispatchTime.now().uptimeNanoseconds
     } catch {
       log.error("inference failed: \(String(describing: error))")
       status = .inferFailed
@@ -512,7 +784,23 @@ final class Session: @unchecked Sendable {
     return InferReply(
       frameID: frameID, status: status, gpuUs: loaded.engine.lastGpuUs, queueUs: queueUs, totalUs: microseconds(since: started),
       outputCount: replied ? count : 0, hidden: replied && !flags.contains(.wantHidden) ? layout.hidden : nil,
-      wantsState: flags.contains(.wantState), ran: true, failure: failure)
+      wantsState: flags.contains(.wantState), ran: true, failure: failure, preloaded: streamed, computedAt: computedAt)
+  }
+
+  /// A compressed frame's image, decoded into `image`, rows of the warped
+  /// shape's last axis.
+  private func decode(_ encoded: UnsafeRawBufferPointer, _ layout: FrameLayout, count: Int? = nil) throws -> UnsafeRawPointer {
+    if imageCapacity < layout.warpedBytes {
+      image?.deallocate()
+      image = .allocate(byteCount: layout.warpedBytes, alignment: 64)
+      imageCapacity = layout.warpedBytes
+    }
+    let out = image!
+    let started = DispatchTime.now().uptimeNanoseconds
+    let plain = count ?? layout.warpedBytes
+    try decoder.decode(encoded, into: out, count: plain, row: layout.warpedRow)
+    codecLine = codecStats.add(encoded: encoded.count, plain: plain, ns: DispatchTime.now().uptimeNanoseconds - started)
+    return UnsafeRawPointer(out)
   }
 
   private func onShutdown(_ message: Message) throws {
@@ -532,6 +820,26 @@ final class Session: @unchecked Sendable {
   /// The comma says why it stops using the link, and what it measured over
   /// it: the whole frame as modeld waited on it, which this end never sees.
   /// Logged next to this session's own numbers; nothing is sent back.
+  /// Whether this session has logged a HOLD_STATUS, and whether the last was near a limit.
+  private var holdLogged = false
+  private var holdNear = false
+
+  /// HOLD_STATUS: the comma's own margin and held counts, kept for the
+  /// dashboard. No reply.
+  private func onHoldStatus(_ message: Message) {
+    guard let d = JSONLine.decode(message.payload), let status = HoldStatus(json: d) else {
+      log.warning("\(who) sent a HOLD_STATUS this server cannot read")
+      return
+    }
+    host.record(hold: status)
+    if status.hasMargin && (!holdLogged || status.fallbackNear != holdNear) {
+      holdLogged = true
+      holdNear = status.fallbackNear
+      let line = "hold status: margin \(status.marginMs) ms (p99 \(status.p99Ms) of \(status.holdMs)\(status.pipelined ? ", pipelined" : "")), \(status.fallbackText)"
+      if status.fallbackNear { log.warning("\(line), near the fallback") } else { log.info(line) }
+    }
+  }
+
   private func onLeave(_ message: Message) {
     let d = JSONLine.decode(message.payload) ?? [:]
     let reason: String
@@ -591,6 +899,10 @@ struct SessionTrips {
   private var slow = 0
   private var maxUs: UInt32 = 0
   private let started = ProcessInfo.processInfo.systemUptime
+  /// Frames whose engine started on the frame before its request came.
+  var ahead = 0
+  /// Requests that came as datagrams for an image ahead that did not all arrive.
+  var lost = 0
 
   mutating func record(totalUs: UInt32) {
     count += 1
@@ -613,7 +925,9 @@ struct SessionTrips {
   var summary: String? {
     guard count > 0 else { return nil }
     let held = Int((ProcessInfo.processInfo.systemUptime - started).rounded())
-    return "\(count) frames in \(held) s, total p50 \(percentile(0.5)) p99 \(percentile(0.99)) max \(maxUs / 1000) ms, \(slow) slow"
+    let early = ahead > 0 ? ", \(ahead) with the vision trunk started ahead of the request" : ""
+    let short = lost > 0 ? ", \(lost) dropped with an image ahead that did not all arrive" : ""
+    return "\(count) frames in \(held) s, total p50 \(percentile(0.5)) p99 \(percentile(0.99)) max \(maxUs / 1000) ms, \(slow) slow\(early)\(short)"
   }
 }
 

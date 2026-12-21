@@ -50,7 +50,7 @@ import time
 from jetlink import protocol as P
 from jetlink.comma import gadget
 from jetlink.openpilot.interface import WIFI_DIAL
-from jetlink.openpilot import model_state, settings
+from jetlink.openpilot import ahead, blackbox_file, model_state, settings
 from jetlink.openpilot.model_state import JetlinkModelState
 from jetlink.transport.priority import background_thread
 
@@ -75,6 +75,14 @@ QUICK_RETRIES = 3
 # off the large model for minutes (10, 20, 40, 60, 60 s after runs of half a
 # minute); a lost link and a join that fails back off as before
 LAG_REJOIN_DELAY_MAX = 5.0
+# A dialed phone (Wi-Fi or LAN) that closed the link itself: its app was
+# restarted, a setting changed, a cable replugged. Its server listens again
+# within a second, so the next dial is REJOIN_DELAY_QUICK away and the streak
+# does not grow: counted as failures, restarts while parked drove the wait to
+# 10, 20 and 60 s, and the owner restarted the app again and again (2026-12-15)
+PHONE_LEFT = ('peer closed the connection', 'Connection reset by peer')
+# a dial that failed (the phone's server not up yet) is tried again this soon
+DIAL_RETRY = 2.0
 # Over Wi-Fi, a link that is ready while openpilot or MADS is in control
 # joins behind the small model, which keeps driving: the large model runs the
 # same frames, its output unused, through its proof (HoldRules.proving), and
@@ -110,6 +118,9 @@ SHADOW_SLOW_LOGS = 60
 # how often a link that is ready but has nowhere to land gets checked, and
 # how long the check may take; both off the frame loop
 KEEPALIVE_PERIOD = 10.0
+# While a link waits for a swap window (the small model drives), the phone's
+# commands are read and the car's state is said this often (_serve_phone)
+PHONE_STATUS_PERIOD = 1.0
 PING_TIMEOUT = 2.0
 # how often a backoff looks at the gadget. A host that configures it again
 # after it went away is a replug, which the backoff is not for: a replugged
@@ -150,6 +161,26 @@ NOT_UP = 'could not bring up the large model'
 LEAVING = {LOST: P.LEAVE_LOST, BEHIND: P.LEAVE_BEHIND}
 # the demotes that count as lag, which says nothing about the cable
 LAGS = (BEHIND, BAD_OUTPUT)
+# why the large model last stopped driving, or let go behind the small one,
+# as a short code for the phone's status (handback_status): the detail the
+# log gives, matched on its start
+HANDBACK_CODES = (('held frame ', 'proof'), ('modeld dropped', 'comma_busy'),
+                  ('the speed is unknown', 'comma_busy'), ('the wheel was not straight', 'wheel'))
+
+
+def handback_code(why: str, detail: str) -> str:
+  """The phone's short code for a hand-back: stall (no answer for a run of
+  frames), late (too many late frames in the window), proof (late in its
+  first frames), comma_busy, wheel (no straight, agreeing moment in time),
+  link (the link failed) or bad_output."""
+  if detail.startswith('held ') and 'in a row' in detail:
+    return 'stall'
+  if detail.startswith('held ') and ' frames in ' in detail:
+    return 'late'
+  for start, code in HANDBACK_CODES:
+    if detail.startswith(start):
+      return code
+  return 'bad_output' if why == BAD_OUTPUT else 'link' if why == LOST else 'late'
 # and as the panel's one line says it while the join tries again, with the
 # `why` of its progress code (status.PROGRESS_CODES 'reconnecting')
 RECONNECTING = {LOST: ('reconnecting', 'lost'), BEHIND: ('fell behind, reconnecting', 'behind'),
@@ -169,8 +200,14 @@ class JoiningModelState:
   """
 
   def __init__(self, small, connect, build, prepare=None, reset_small=None, *, progress, log, in_control=None,
-               name=None, over_wifi=False):
+               name=None, over_wifi=False, car_status=None, command=None):
     self._small = small
+    # the phone's car state and set speed while the small model drives
+    # (_serve_phone); the large model's own state does both while it runs
+    self._car_status = car_status
+    self._command = command
+    self._phone_cmd: dict | None = None
+    self._phone_cmd_at = 0.0
     # the link dials a phone over the network (the wifi setting): a hand-back
     # for lag is retried within LAG_REJOIN_DELAY_MAX
     self._over_wifi = over_wifi
@@ -209,6 +246,8 @@ class JoiningModelState:
     self._lock = threading.Lock()
     self._rejoin = threading.Event()
     self._rejoin.set()
+    # the black box's files (temporary, blackbox_file): its writer, off the frame thread
+    blackbox_file.FILE.start()
     # earliest the join loop may try again. Without a backoff a fault that
     # recurs on the first frame after every swap is a connect, build and demote
     # every 700 ms for the drive, each costing modeld a 100 ms frame
@@ -224,6 +263,12 @@ class JoiningModelState:
     self._handovers = 0
     # set on a frame the large model fell behind on; the next frame demotes
     self._lagging = False
+    self._lag_detail = ''
+    # hand-backs this drive (the large model stopped driving), lets-go behind
+    # the small model, and the last of either, for the phone (handback_status)
+    self._handback_count = 0
+    self._letgo_count = 0
+    self._last_handback: tuple[str, str, float, bool] | None = None
     # modeld's share of dropped camera frames, for the frame about to run
     self._frame_drop_ratio = 0.0
     # set by the large model's first frame: the join thread clears the
@@ -412,19 +457,27 @@ class JoiningModelState:
     if self._lagging:
       # the last frame was the large model's last, published as it came
       self._lagging = False
-      self._demote(BEHIND)
+      self._demote(BEHIND, self._lag_detail)
     elif self._active is not self._small and self._frame_drop_ratio > DROP_LIMIT:
       # modeld is behind the large model; this frame is the small model's
       self._log.warning("jetlink: modeld dropped %.2f %% of camera frames behind the large model, "
                         "the small model drives from this one", self._frame_drop_ratio * 100)
-      self._demote(BEHIND)
+      self._demote(BEHIND, f'modeld dropped {self._frame_drop_ratio * 100:.2f} % of camera frames')
     self._maybe_swap()
     if self._shadow is not None:
       return self._run_shadow(bufs, transforms, inputs, after_enqueue)
     if self._active is self._small:
       self._small_frames += 1
-      return self._small.run(bufs, transforms, inputs, after_enqueue)
+      return self._run_small(bufs, transforms, inputs, after_enqueue)
     return self._run_big(bufs, transforms, inputs, after_enqueue)
+
+  def _run_small(self, bufs, transforms, inputs, after_enqueue):
+    """The small model's frame, holding the GPU: behind the large model the
+    early warp's thread may be on it, and tinygrad's device is not for two
+    threads at once (2026-12-13: a GPU signal left unset, modeld died 30 s
+    later). The thread holds it a warp at a time, a few ms at most."""
+    with ahead.GPU:
+      return self._small.run(bufs, transforms, inputs, after_enqueue)
 
   def _run_big(self, bufs, transforms, inputs, after_enqueue):
     big = self._big
@@ -438,12 +491,13 @@ class JoiningModelState:
     except Exception as e:
       failed = time.monotonic()
       self._log.exception("jetlink: large model failed mid-drive, back to the small model")
-      self._demote(BAD_OUTPUT if isinstance(e, P.NotFinite) else LOST)
+      self._dump_blackbox(big, f'{type(e).__name__}: {e}')
+      self._demote(BAD_OUTPUT if isinstance(e, P.NotFinite) else LOST, f'{type(e).__name__}: {e}')
       demoted = time.monotonic()
       # re-run the frame rather than propagate: modeld's fallback is permanent,
       # this one is retryable. after_enqueue is dropped, the large model may
       # already have called it
-      result = self._small.run(bufs, transforms, inputs, None)
+      result = self._run_small(bufs, transforms, inputs, None)
       # all of it is one modeld frame, 42 to 107 ms measured with the small
       # model warm. The dropped camera frames are forgiven
       # (modeld sees the model change), but the log should say which part it was
@@ -465,6 +519,7 @@ class JoiningModelState:
     if big.behind:
       # this frame's output is published as it came; its stall is forgiven now
       self._lagging = True
+      self._lag_detail = str(big.behind)
       self._handed_over()
       self._log.warning("jetlink: large model %s, the small model drives from the next", big.behind)
     return result
@@ -498,6 +553,8 @@ class JoiningModelState:
       big = self._build(client, spec)
       big.lat_delay = getattr(self._small, 'lat_delay', big.lat_delay)
       big.v_ego = self._v_ego
+      # the phone's status says the hand-backs, whichever large model sends it
+      big.handback_status = self._handback_status
       self._log.warning("jetlink: built the large model state in %.0f ms", (time.monotonic() - t0) * 1000)
     except Exception:
       self._log.exception("jetlink: could not bring up the large model, staying small")
@@ -548,7 +605,7 @@ class JoiningModelState:
     if self._v_ego is None or self._frame_drop_ratio > DROP_LIMIT:
       self._let_shadow_go(BEHIND, f'the speed is unknown or modeld is behind '
                                   f'(drop ratio {self._frame_drop_ratio * 100:.2f} %)')
-      return self._small.run(bufs, transforms, inputs, after_enqueue)
+      return self._run_small(bufs, transforms, inputs, after_enqueue)
     t0 = time.monotonic()
     try:
       big.prepare(bufs, transforms, inputs)
@@ -556,15 +613,17 @@ class JoiningModelState:
       big.send(False)
     except Exception:
       self._log.exception("jetlink: the large model failed behind the small one")
+      self._dump_blackbox(big, 'its link failed')
       self._let_shadow_go(LOST, 'its link failed')
-      return self._small.run(bufs, transforms, inputs, after_enqueue)
+      return self._run_small(bufs, transforms, inputs, after_enqueue)
     t2 = time.monotonic()
-    result = self._small.run(bufs, transforms, inputs, after_enqueue)
+    result = self._run_small(bufs, transforms, inputs, after_enqueue)
     t3 = time.monotonic()
     try:
       big_out = big.end(None, unused=True)
     except Exception as e:
       self._log.exception("jetlink: the large model failed behind the small one")
+      self._dump_blackbox(big, f'{type(e).__name__}: {e}')
       self._let_shadow_go(BAD_OUTPUT if isinstance(e, P.NotFinite) else LOST, 'its link failed')
       return result
     t4 = time.monotonic()
@@ -607,6 +666,7 @@ class JoiningModelState:
     self._swap_in(big)
     self._log.warning("jetlink: large model takes over %s, after %d frames behind the small model",
                       how, self._shadow_frames)
+    blackbox_file.FILE.write(f"takeover {how}, after {self._shadow_frames} frames behind")
 
   def _let_shadow_go(self, why: str, detail: str) -> None:
     """The large model behind the small one is retired, as a hand-back
@@ -619,11 +679,16 @@ class JoiningModelState:
       self._drops += 1
     with self._lock:
       self._retired = (big, why)
+    self._letgo_count += 1
+    self._last_handback = (handback_code(why, detail), detail, time.monotonic(), False)
     self._log.warning("jetlink: the large model behind the small one let go after %d frames: %s",
                       self._shadow_frames, detail)
-    self._back_off(lag=why in LAGS)
+    self._back_off(lag=why in LAGS, phone_left=self._phone_left(detail))
+    # after the backoff: the join thread acts on _retired at once
+    blackbox_file.FILE.write(f"letgo {handback_code(why, detail)} after {self._shadow_frames} frames at "
+                             f"{(self._v_ego or 0) * 3.6:.0f} km/h: {detail}")
 
-  def _demote(self, why: str) -> None:
+  def _demote(self, why: str, detail: str = '') -> None:
     """Back to the small model, from a reset history. On the frame thread, so
     nothing here waits: the join thread reads the port, reports and closes
     the link, moments later. Counted as a lost link or a hand-back for lag,
@@ -637,12 +702,44 @@ class JoiningModelState:
       self._drops += 1
     with self._lock:
       self._retired = (big, why)
-    self._back_off(lag=why in LAGS)
+    self._handback_count += 1
+    self._last_handback = (handback_code(why, detail or why), detail or why, time.monotonic(), True)
+    self._back_off(lag=why in LAGS, phone_left=self._phone_left(detail))
     self._active = self._small
+    # after the backoff: the join thread acts on _retired at once
+    blackbox_file.FILE.write(f"handback {handback_code(why, detail or why)} #{self._handback_count} at "
+                             f"{(self._v_ego or 0) * 3.6:.0f} km/h: {detail or why}")
     self._handed_over()
     self._loading = True
     if self._reset_small is not None:
       self._reset_small()
+
+  def _dump_blackbox(self, big, why: str) -> None:
+    """The large model's black box to the log (model_state.BlackBox), if it keeps one."""
+    try:
+      getattr(big, 'dump_blackbox', lambda why: None)(why)
+    except Exception:
+      self._log.exception("jetlink: could not log the black box")
+
+  def _handback_status(self) -> dict:
+    """For the phone's HOLD_STATUS: hand-backs this drive, lets-go behind the
+    small model, the last of either (code, the log's detail, seconds ago,
+    whether the large model was driving), and where a rejoin stands:
+    proving (its first frames behind the small model), waiting (proved, for a
+    straight wheel with the models agreeing) or None."""
+    out: dict = {'handbacks': self._handback_count, 'letgos': self._letgo_count}
+    last = self._last_handback
+    if last is not None:
+      code, detail, at, driving = last
+      out['last_handback'] = {'code': code, 'text': detail[:80], 'ago_s': round(time.monotonic() - at),
+                              'driving': driving}
+    rejoin = None
+    shadow = self._shadow
+    if shadow is not None:
+      rules = getattr(shadow, 'rules', None) or model_state.strict()
+      rejoin = 'proving' if self._shadow_frames < rules.proving else 'waiting'
+    out['rejoin'] = rejoin
+    return out
 
   def _handed_over(self) -> None:
     self._handovers += 1
@@ -683,7 +780,11 @@ class JoiningModelState:
     except Exception:
       self._log.exception("jetlink: could not say why the link is left")
 
-  def _back_off(self, lag: bool = False) -> None:
+  def _phone_left(self, detail: str) -> bool:
+    """Did a dialed phone close the link itself (PHONE_LEFT)?"""
+    return self._over_wifi and any(m in (detail or '') for m in PHONE_LEFT)
+
+  def _back_off(self, lag: bool = False, phone_left: bool = False) -> None:
     """Push the next attempt out, further each time one fails on its heels.
 
     Each failed cycle is a swap frame, a demote frame and the alerts that go
@@ -692,6 +793,13 @@ class JoiningModelState:
     held for STABLE_SECONDS starts a new streak.
     """
     held = time.monotonic() - self._joined_at if self._joined_at else 0.0
+    if phone_left:
+      self._joined_at = 0.0
+      self._rejoin_at = time.monotonic() + REJOIN_DELAY_QUICK
+      self._rejoin.set()
+      self._log.warning("jetlink: the phone closed the link (held %.0f s): next dial in %.0f s, failure %d as before",
+                        held, REJOIN_DELAY_QUICK, self._failures)
+      return
     stable = bool(self._joined_at) and held > STABLE_SECONDS
     self._failures = 1 if stable else self._failures + 1
     if stable:
@@ -787,7 +895,7 @@ class JoiningModelState:
         # expected while the Jetson boots, so no stack trace. A failure that
         # knows when it is worth asking again says so (link.ModelMissing), and
         # what the panel should show meanwhile
-        delay = getattr(e, 'retry_after', REJOIN_DELAY)
+        delay = getattr(e, 'retry_after', DIAL_RETRY if self._over_wifi else REJOIN_DELAY)
         if waiting := getattr(e, 'waiting', None):
           self._report('connect', waiting, getattr(e, 'code', None))
         self._log.warning("jetlink: not joined yet (%s), retrying in %.0fs", e, delay)
@@ -832,15 +940,19 @@ class JoiningModelState:
     The client is taken out of _joined for the ping and put back after, so the
     frame loop sees a whole one or none, and never waits on the lock.
     """
+    last_ping = time.monotonic()
     while not self._stop.is_set():
-      if self._rejoin.wait(KEEPALIVE_PERIOD):
+      if self._rejoin.wait(min(PHONE_STATUS_PERIOD, KEEPALIVE_PERIOD)):
         return
       with self._lock:
         joined, self._joined = self._joined, None
       if joined is None:
         return  # swapped in on a frame, or closed under us
       try:
-        joined[0].ping(timeout=PING_TIMEOUT)
+        self._serve_phone(joined[0])
+        if time.monotonic() - last_ping >= KEEPALIVE_PERIOD:
+          last_ping = time.monotonic()
+          joined[0].ping(timeout=PING_TIMEOUT)
       except Exception as e:
         self._available = False
         self._log.warning("jetlink: the link died before it could be used (%s), reopening", e)
@@ -860,6 +972,40 @@ class JoiningModelState:
         self._say_leaving(joined[0], P.LEAVE_STOPPED)
         joined[0].close()
         return
+
+  def _serve_phone(self, client) -> None:
+    """While the small model drives over a waiting link: the phone's newest
+    command (its set speed) is applied as the large model's state would, and
+    the car's state goes back in a HOLD_STATUS with no hold numbers
+    (driving "small"), so the phone's buttons and car cards keep working.
+    Nothing for a client that knows neither (an older or a gadget link)."""
+    if not hasattr(client, 'hold_status'):
+      return
+    client.read_waiting()
+    cmd = client.take_command() if hasattr(client, 'take_command') else None
+    if isinstance(cmd, dict):
+      if self._command is None:
+        result = 'rejected:unsupported'
+      else:
+        try:
+          result = str(self._command(cmd))
+        except Exception as e:
+          self._log.warning("jetlink: command %s failed: %s: %s", cmd, type(e).__name__, e)
+          result = 'rejected:error'
+      self._phone_cmd, self._phone_cmd_at = {'id': cmd.get('id'), 'result': result}, time.monotonic()
+      self._log.warning("jetlink: command %s while the small model drives: %s", cmd.get('id'), result)
+    status: dict = {'driving': 'small'}
+    if self._car_status is not None:
+      try:
+        status.update(self._car_status())
+      except Exception as e:
+        self._log.warning("jetlink: car status failed: %s: %s", type(e).__name__, e)
+    status.update(self._handback_status())
+    if self._phone_cmd is not None and time.monotonic() - self._phone_cmd_at <= model_state.CMD_SHOWN:
+      car = status.get('cmd')
+      if not isinstance(car, dict) or not isinstance(car.get('id'), int) or car['id'] < (self._phone_cmd.get('id') or 0):
+        status['cmd'] = self._phone_cmd
+    client.hold_status(status)
 
   def _write_loop(self) -> None:
     """The runtime record (gadget.MODELD), once a second, on a hand-back and on
@@ -971,6 +1117,12 @@ def _ahead(cameras, client, warp, model_size: tuple[int, int], log):
     return None
 
 
+def _phones_pipeline(client) -> bool | str | None:
+  """The phone's say on pipelining at its hello (JetlinkClient.pipeline_wanted): True, False, 'auto' or None."""
+  wanted = getattr(client, 'pipeline_wanted', None)
+  return wanted if isinstance(wanted, bool) or wanted == 'auto' else None
+
+
 def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
   """The model modeld runs: the small model now, the Jetson once it is there.
   Returns straight away; the join runs in the background.
@@ -984,7 +1136,23 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
   face = op.model_face()
   ready: dict = {}
   # the setting as this modeld starts: a change waits for the next drive
-  link = links.Link(parts.log, dial=WIFI_DIAL if parts.settings.mode() == 'wifi' else None)
+  def parked():
+    # The car's own state in this process, not IsOffroad: modeld runs onroad,
+    # and the driver retries at a stop with the ignition still on.
+    status = op.car_status() if hasattr(op, 'car_status') else {}
+    return status.get('engaged') is False and status.get('v_kph') == 0
+
+  link = links.Link(parts.log, dial=WIFI_DIAL if parts.settings.mode() == 'wifi' else None, parked=parked)
+  op_command = getattr(op, 'command', None)
+
+  def command(cmd):
+    # A LAN retry is the link's, not the car's: the phone's button asks the
+    # comma to restart Ethernet negotiation while stopped and disengaged.
+    if cmd.get('cmd') == 'lan_retry':
+      return link.retry_lan()
+    if op_command is None:
+      return 'rejected:unsupported'
+    return op_command(cmd)
 
   def prepare():
     from jetlink.openpilot.interface import FrameWarp, conformance
@@ -1012,8 +1180,11 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
       link.close()
       raise
     from jetlink.openpilot import ahead
-    # over Wi-Fi no frame goes ahead (TcpTransport.frames_ahead): no cameras, no learning frames
-    cameras = None if link.dial is not None else ahead.prepare(op, warp, parts.log)
+    # Over Wi-Fi a frame goes ahead only to a phone that offers datagrams there
+    # ("Send Frames Ahead over Wi-Fi"), known at its hello: the cameras are
+    # made here either way, tens of ms before the frame loop, and _ahead
+    # leaves them unused on a link with no datagrams (TcpTransport.frames_ahead)
+    cameras = ahead.prepare(op, warp, parts.log)
     ready.update(warp=warp, geometry=geometry, cameras=cameras)
 
   def build(client, spec):
@@ -1022,11 +1193,28 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
     if warp is None:
       raise RuntimeError('no prepared warp for the server model geometry')
     # over Wi-Fi a phone's round trip sits at the hold line: its own rules
+    # always, never, or while the phone is slow (model_state.AutoPipeline)
+    pipe = 'off' if link.dial is None else settings.pipeline_mode(
+      wired=link.wired, lan=parts.settings.pipeline_lan(), server=_phones_pipeline(client))
     state = JetlinkModelState(client, spec, warp, face=face, log=parts.log, event=op.event,
                               rules=model_state.WIFI if link.dial is not None else None,
-                              pipeline=link.dial is not None and settings.pipelined())
+                              pipeline=pipe == 'on', adaptive=pipe == 'auto',
+                              car_status=getattr(op, 'car_status', None), command=command)
+    if link.dial is not None and not state.pipeline and not state.adaptive and link.wired:
+      parts.log.warning("jetlink: over LAN (%s): not pipelined, each frame publishes its own answer", link.iface)
     # last: its thread has an owner to stop it from here on
     state.ahead = _ahead(ready.get('cameras'), client, warp, (img_w * 2, img_h * 2), parts.log)
+    if state.ahead is None and getattr(client.t, 'ahead_on_stream', False):
+      client.t.ahead_on_stream = False
+      client.compress_parts = False
+      client.ahead_split = False
+    if state.ahead is None and link.dial is not None and getattr(client.t, 'datagrams', False):
+      # Wi-Fi datagrams are for frames ahead: without the early warp every
+      # frame would go whole as datagrams, which over a phone's hotspot held
+      # far more frames than the stream (rtt p90 193 ms against ~55)
+      client.t.stop_datagrams()
+      client.compress_parts = False
+      parts.log.warning("jetlink: no early warp here: frames stay on the Wi-Fi stream")
     return state
 
   def connect(should_stop=None):
@@ -1034,7 +1222,8 @@ def join(parts, cam_w: int, cam_h: int, small) -> JoiningModelState:
 
   return JoiningModelState(small, connect, build, prepare, reset_small=lambda: ready['reset_small'](),
                            progress=parts.progress, log=parts.log, in_control=op.in_control,
-                           name=parts.models.name_for, over_wifi=link.dial is not None)
+                           name=parts.models.name_for, over_wifi=link.dial is not None,
+                           car_status=getattr(op, 'car_status', None), command=command)
 
 
 def model_curvature(output, v_ego: float) -> float | None:

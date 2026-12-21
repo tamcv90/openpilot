@@ -16,12 +16,16 @@ code that drives.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import itertools
+import os
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
 
+from jetlink import protocol as P
 from jetlink.openpilot import model_state
 from jetlink.spec import ModelSpec
 from tests.openpilot import fakes
@@ -74,8 +78,11 @@ class FakeClient:
     # whether each frame asked
     self.busy: set[int] = set()
     self.skippable = []
+    # frames (by frame_id) the server answers Status.NOT_FINITE, which the
+    # client raises, the link kept
+    self.not_finite: set[int] = set()
 
-  def infer_begin(self, data, packed, frame_id, reset=False, want_state=False, skip_if_busy=False):
+  def infer_begin(self, data, packed, frame_id, reset=False, want_state=False, skip_if_busy=False, preloaded=False):
     self.skippable.append(skip_if_busy)
     if skip_if_busy and frame_id in self.busy:
       return None
@@ -89,6 +96,8 @@ class FakeClient:
     if hold is not None and (seq in self.late or seq in self.keep):
       return None
     self._in_flight.remove(seq)
+    if seq in self.not_finite:
+      raise P.NotFinite(f'inference output is not finite: NOT_FINITE (frame {seq})')
     self.last_output = self.output
     self._piggyback()
     return self.output
@@ -367,6 +376,131 @@ class TestHold(ModelStateTest):
     self.assertEqual(behind, [None] * len(behind))
 
 
+class TestHoldStatus(TestHold):
+  """HOLD_STATUS: the comma's own numbers on handing back, for the phone."""
+
+  def test_lan_status_follows_the_actual_early_warp(self):
+    state, _ = self.holding(lambda seq: False, n=3)
+    self.assertNotIn('lan', state.hold_status())
+    state.client.lan_info = {'iface': 'eth0', 'mbps': 1000}
+    state.client.compress = False
+    state.ahead = SimpleNamespace(used=97, missed=3)
+    self.assertEqual(state.hold_status()['lan'], {'iface': 'eth0', 'mbps': 1000, 'compressed': False,
+                                                  'ahead': True, 'used': 97, 'missed': 3})
+    state.ahead = None
+    self.assertFalse(state.hold_status()['lan']['ahead'])
+
+  def test_the_lan_rate_is_read_again_for_each_status(self):
+    # The dial's snapshot is only the starting value: a link that comes up
+    # at 100 and renegotiates must say 1000 on the next status.
+    state, _ = self.holding(lambda seq: False, n=3)
+    client = state.client
+    client.lan_info = {'iface': 'eth0', 'mbps': 100}
+    client.compress = False
+    rates = [{'iface': 'eth0', 'mbps': 100}, {'iface': 'eth0', 'mbps': 1000}]
+    client.lan_refresh = lambda: rates.pop(0)
+    self.assertEqual(state.hold_status()['lan']['mbps'], 100)
+    self.assertEqual(state.hold_status()['lan']['mbps'], 1000)
+
+  def test_it_counts_held_frames_against_the_limits(self):
+    state, _ = self.holding(lambda seq: seq in (3, 4), n=6)
+    st = state.hold_status()
+    self.assertEqual(st['hold_ms'], model_state.HOLD_FRAME * 1e3)
+    self.assertFalse(st['pipelined'])
+    self.assertEqual(st['held_window'], 2)
+    self.assertEqual(st['held_allowed'], model_state.HOLDS_ALLOWED)
+    self.assertEqual(st['in_a_row_limit'], model_state.HOLDS_IN_A_ROW)
+    self.assertEqual(st['in_a_row'], 0, 'frames 5 and 6 were on time')
+    self.assertEqual(st['frames'], 6)
+    self.assertAlmostEqual(st['margin_ms'], st['hold_ms'] - st['p99_ms'], places=1)
+
+  def test_it_goes_to_the_client_once_a_second_with_the_longest_run(self):
+    sent = []
+    with mock.patch.object(model_state, 'HOLD_STATUS_PERIOD', 0.0):
+      state, _ = self.holding(lambda seq: seq in (2, 3), n=4)
+      state.client.hold_status = sent.append
+      self.frames(state, 1)
+    self.assertEqual(len(sent), 1)
+    self.assertEqual(sent[0]['in_a_row_max'], 2, 'the run of 2 held frames, though it ended')
+    self.assertIn('margin_ms', sent[0])
+
+  def test_a_client_without_it_is_left_alone(self):
+    with mock.patch.object(model_state, 'HOLD_STATUS_PERIOD', 0.0):
+      state, _ = self.holding(lambda seq: False, n=3)
+    self.assertFalse(hasattr(state.client, 'hold_status'))
+
+
+class TestCarStatusAndCommands(ModelStateTest):
+  """The car's side of HOLD_STATUS and the phone's COMMANDs, both the
+  openpilot side's to answer."""
+
+  def made(self, car_status=None, command=None):
+    spec = spec_for(STATEFUL)
+    client = FakeClient()
+    state = model_state.JetlinkModelState(client, spec, FakeWarp(np.zeros(np.prod(spec.warped_shape), np.uint8)),
+                                          face=fakes.FACE, log=self.log, car_status=car_status, command=command,
+                                          event=lambda name, **fields: self.events.append((name, fields)))
+    return state, client
+
+  def test_the_status_carries_the_cars_side_and_who_drives(self):
+    state, _ = self.made(car_status=lambda: {'engaged': True, 'wheel': 'active', 'set_kph': 60})
+    st = state.hold_status()
+    self.assertEqual((st['engaged'], st['wheel'], st['set_kph'], st['driving']), (True, 'active', 60, 'big'))
+    state._unused = True
+    self.assertEqual(state.hold_status()['driving'], 'small')
+
+  def test_the_status_carries_the_hand_backs(self):
+    state, _ = self.made()
+    self.assertNotIn('handbacks', state.hold_status())
+    state.handback_status = lambda: {'handbacks': 2, 'letgos': 1, 'rejoin': 'proving'}
+    st = state.hold_status()
+    self.assertEqual((st['handbacks'], st['letgos'], st['rejoin']), (2, 1, 'proving'))
+    def boom():
+      raise RuntimeError('gone')
+    state.handback_status = boom
+    self.assertIn('hold_ms', state.hold_status())
+
+  def test_a_failing_car_status_leaves_the_rest(self):
+    def boom():
+      raise RuntimeError('no sm')
+    state, _ = self.made(car_status=boom)
+    self.assertIn('hold_ms', state.hold_status())
+
+  def test_a_command_is_answered_and_said_in_the_status(self):
+    asked = []
+    state, client = self.made(command=lambda cmd: asked.append(cmd) or 'shadow')
+    client.take_command = lambda: {'id': 3, 'cmd': 'set_speed', 'kph': 40}
+    state._take_command()
+    self.assertEqual(asked, [{'id': 3, 'cmd': 'set_speed', 'kph': 40}])
+    self.assertEqual(state.hold_status()['cmd'], {'id': 3, 'result': 'shadow'})
+    self.assertEqual(self.events[-1], ('jetlinkCommand', {'cmd': 'set_speed', 'id': 3, 'result': 'shadow'}))
+    with mock.patch.object(model_state.time, 'monotonic', return_value=state._cmd_at + model_state.CMD_SHOWN + 1):
+      self.assertNotIn('cmd', state.hold_status())
+
+  def test_the_cars_word_on_the_same_command_wins(self):
+    car = {}
+    state, client = self.made(car_status=lambda: dict(car), command=lambda cmd: 'pressing')
+    client.take_command = lambda: {'id': 9, 'cmd': 'set_speed', 'kph': 40}
+    state._take_command()
+    self.assertEqual(state.hold_status()['cmd'], {'id': 9, 'result': 'pressing'})
+    car['cmd'] = {'id': 8, 'result': 'done'}   # an older one: ours
+    self.assertEqual(state.hold_status()['cmd'], {'id': 9, 'result': 'pressing'})
+    car['cmd'] = {'id': 9, 'result': 'done'}
+    self.assertEqual(state.hold_status()['cmd'], {'id': 9, 'result': 'done'})
+
+  def test_with_no_answerer_or_a_failing_one_it_is_rejected(self):
+    state, client = self.made()
+    client.take_command = lambda: {'id': 1, 'cmd': 'set_speed', 'kph': 40}
+    state._take_command()
+    self.assertEqual(state.hold_status()['cmd']['result'], 'rejected:unsupported')
+    def boom(cmd):
+      raise ValueError('x')
+    state, client = self.made(command=boom)
+    client.take_command = lambda: {'id': 2, 'cmd': 'set_speed', 'kph': 40}
+    state._take_command()
+    self.assertEqual(state.hold_status()['cmd']['result'], 'rejected:error')
+
+
 class TestTheFace(ModelStateTest):
   """What modeld reads off the model is comma's, as the adapter hands it over."""
 
@@ -395,6 +529,36 @@ class TestTheFace(ModelStateTest):
     self.assertEqual(set(out), set(SLICES))
     self.assertEqual(out['plan'].shape, (1, 990))
     self.assertTrue((out['plan'] == 2.0).all())
+
+  def test_an_output_that_is_not_finite_never_reaches_the_parser(self):
+    # the joining model hands back on it (joining.BAD_OUTPUT), even an inf
+    # std that modeld's parser would clip to a finite one
+    for bad in (np.nan, np.inf, -np.inf):
+      with self.subTest(bad):
+        client = FakeClient()
+        client.output[slice(*SLICES['plan'])][7] = bad
+        state = self.make(spec_for(STATEFUL), client)
+        state.parser = mock.Mock()
+        with self.assertRaisesRegex(P.NotFinite, 'frame 1: the output'):
+          self.frames(state, 1)
+        state.parser.parse_outputs.assert_not_called()
+        self.assertEqual(state.trips.frames, 1, 'counted for the leave')
+
+  def test_a_finite_output_that_parses_to_inf_is_not_finite_either(self):
+    client = FakeClient()
+    state = self.make(spec_for(STATEFUL), client)
+    state.parser = mock.Mock(**{'parse_outputs.return_value': {'plan': np.array([1.0, np.inf], np.float32)}})
+    with self.assertRaisesRegex(P.NotFinite, 'frame 1: the parsed output'):
+      self.frames(state, 1)
+
+  def test_one_the_server_found_is_raised_and_counted(self):
+    client = FakeClient()
+    client.not_finite.add(2)
+    state = self.make(spec_for(STATEFUL), client)
+    self.frames(state, 1)
+    with self.assertRaisesRegex(P.NotFinite, 'NOT_FINITE'):
+      self.frames(state, 1)
+    self.assertEqual(state.trips.frames, 2)
 
   def test_closing_it_closes_its_link(self):
     client = mock.Mock()
@@ -436,6 +600,21 @@ class TestTelemetry(ModelStateTest):
     client.t.send_totals['messages'] += 1
     self.assertEqual(sends[0]['totals']['messages'], 100)
 
+  def test_the_codec_and_the_round_trips_go_to_the_log(self):
+    client = FakeClient()
+    client.last_state = {'gpu_temp': 51.0}
+    client.t.last_send = {'submit_ms': 3.0}
+    client.t.send_totals = {'messages': 1}
+    client.codec_stats = lambda: {'codec': 'zstd-hdelta', 'codec_ratio': 2.5}
+    client.rtt_stats = lambda: {'n': 20, 'rtt_p50': 41.0}
+    with mock.patch.object(model_state, 'RTT_LOG_PERIOD', 0.0):
+      self.run_frames(STATEFUL, n=2, client=client)
+    sends = [fields for name, fields in self.events if name == 'jetlinkSend']
+    self.assertEqual(sends[0]['codec_ratio'], 2.5)
+    self.assertTrue(self.log.has('jetlink: rtt n=20 rtt_p50=41.0 codec=zstd-hdelta codec_ratio=2.5'))
+    # not pipelined, so rtt is the reply's own time
+    self.assertTrue(self.log.has('codec_ratio=2.5 pipelined=0'))
+
   def test_nothing_back_yet_is_nothing_logged(self):
     self.run_frames(STATEFUL, n=4)
     self.assertEqual(self.events, [])
@@ -449,5 +628,617 @@ class TestTelemetry(ModelStateTest):
     self.assertEqual(callback.call_count, 3)
 
 
+class FakeAhead:
+  """ahead.AheadWarp as the model state uses it: `early` names the link frame
+  ids whose image went ahead."""
+
+  def __init__(self, early=()):
+    self.early = set(early)
+    self.taken, self.planned = [], []
+    self.stopped = None
+    self.closed = False
+    self.stops = 0
+    self.used = 0
+    self.times = []
+
+  def timed(self, host_us, loop_ns):
+    self.times.append((self.taken[-1], host_us, loop_ns))
+
+  def take(self, bufs, transforms, frame_id):
+    self.taken.append(frame_id)
+    if frame_id in self.early and self.stopped is None:
+      self.used += 1
+      return SimpleNamespace(frame_id=frame_id)
+    return None
+
+  def stop(self):
+    self.stops += 1
+
+  def plan(self, transforms, frame_id):
+    self.planned.append(frame_id)
+
+  def off(self):
+    return self.stopped
+
+  def summary(self):
+    return {'off': self.stopped}
+
+  def close(self):
+    self.closed = True
+
+
+class PreloadingClient(FakeClient):
+  """A client whose infer_begin takes a frame that went ahead."""
+
+  def __init__(self):
+    super().__init__()
+    self.preloaded = []
+
+  def infer_begin(self, data, packed, frame_id, reset=False, want_state=False, skip_if_busy=False, preloaded=False):
+    self.preloaded.append((frame_id, data is None, preloaded))
+    return super().infer_begin(b'' if data is None else data, packed, frame_id, reset, want_state, skip_if_busy)
+
+  def close(self):
+    pass
+
+
+class TestAhead(ModelStateTest):
+  def state(self, ahead):
+    spec = spec_for(STATEFUL)
+    client = PreloadingClient()
+    state = self.make(spec, client)
+    state.ahead = ahead
+    return state, client
+
+  def test_a_frame_that_went_ahead_is_not_warped_or_sent_again(self):
+    ahead = FakeAhead(early={2, 3})
+    state, client = self.state(ahead)
+    self.frames(state, 4)
+    # frames 1 and 4 the old way, warp and all; 2 and 3 as a request with no image
+    self.assertEqual(client.preloaded, [(1, False, False), (2, True, True), (3, True, True), (4, False, False)])
+    self.assertEqual(len(state.warp.started), 2)
+    # asked for every frame, and the next set up once each was on its way
+    self.assertEqual(ahead.taken, [1, 2, 3, 4])
+    self.assertEqual(ahead.planned, [2, 3, 4, 5])
+    # and each timed as it was answered, for the early warp's report on what a frame costs each way
+    self.assertEqual([frame for frame, _, _ in ahead.times], [1, 2, 3, 4])
+    self.assertTrue(all(loop_ns > 0 for _, _, loop_ns in ahead.times))
+
+  def test_when_the_early_warp_stops_the_history_starts_over_once(self):
+    ahead = FakeAhead(early={2, 3, 4, 5})
+    state, client = self.state(ahead)
+    self.frames(state, 2)
+    ahead.stopped = 'rows 10-20 changed after they were read'
+    self.frames(state, 3)
+    self.assertEqual([frame[3] for frame in client.sent], [True, False, True, False, False])   # reset on 1 and on 3
+    self.assertEqual([p[2] for p in client.preloaded], [False, True, False, False, False])
+    self.assertTrue(any('changed after they were read' in line for line in self.log.lines()))
+
+  def test_over_a_phones_cable_nothing_goes_ahead_until_there_is_an_output_to_hold(self):
+    # there a frame ahead goes as datagrams and can be lost with a piece of
+    # its image: only a frame modeld can publish its last output for
+    ahead = FakeAhead()
+    state, client = self.state(ahead)
+    client.t.datagrams = True
+    self.frames(state, 3)
+    # frame 1 went with nothing to hold, so nothing was set up for frame 2
+    self.assertEqual(ahead.planned, [3, 4])
+    # and over USB, where nothing is lost, every frame is set up
+    ahead = FakeAhead()
+    state, client = self.state(ahead)
+    self.frames(state, 3)
+    self.assertEqual(ahead.planned, [2, 3, 4])
+
+  def test_an_early_warp_that_stops_before_any_frame_went_ahead_resets_nothing(self):
+    # a camera whose timing would not measure, seconds into the drive: the
+    # host's history is modeld's own frames, and stays
+    ahead = FakeAhead()
+    state, client = self.state(ahead)
+    self.frames(state, 2)
+    ahead.stopped = 'ValueError: the rows do not land on a line'
+    self.frames(state, 3)
+    self.assertEqual([frame[3] for frame in client.sent], [True, False, False, False, False])   # the join's reset alone
+    self.assertTrue(any('the rows do not land on a line' in line for line in self.log.lines()))
+
+  def test_a_retired_model_stops_its_early_warp_and_keeps_its_link(self):
+    ahead = FakeAhead()
+    state, client = self.state(ahead)
+    closed = []
+    client.close = lambda: closed.append(True)
+    # the frame loop's: nothing waits, and the thread is still there to be waited out
+    state.stop_ahead(wait=False)
+    self.assertEqual((ahead.stops, ahead.closed), (1, False))
+    self.assertIs(state.ahead, ahead)
+    # the join thread's
+    state.stop_ahead()
+    self.assertTrue(ahead.closed)
+    self.assertIsNone(state.ahead)
+    self.assertEqual(closed, [])
+    # and once is enough
+    state.stop_ahead()
+    state.close()
+    self.assertEqual(closed, [True])
+
+  def test_closing_stops_the_thread_before_the_link(self):
+    ahead = FakeAhead()
+    state, _ = self.state(ahead)
+    state.close()
+    self.assertTrue(ahead.closed)
+
+
 if __name__ == '__main__':
   unittest.main()
+
+
+class TellingClient(FakeClient):
+  """A client that says which frame its newest reply answers
+  (JetlinkClient.last_frame_id), as the real one does."""
+
+  def __init__(self):
+    super().__init__()
+    self.last_frame_id = None
+
+  def infer_end(self, seq, hold=None):
+    out = super().infer_end(seq, hold)
+    if out is not None:
+      self.last_frame_id = seq
+    return out
+
+  def drain(self):
+    before = list(self._in_flight)
+    taken = super().drain()
+    if taken:
+      self.last_frame_id = before[taken - 1]
+    return taken
+
+
+class TestWifiRules(ModelStateTest):
+  """model_state.WIFI: the hold rules for a phone over its hotspot, whose
+  round trip sits at HOLD_FRAME."""
+
+  def driving(self, n: int, *, late=frozenset(), keep=frozenset(), v_ego=None, rules=model_state.WIFI):
+    """`n` frames under `rules`; `late` replies come by the next frame's
+    drain (a plan one frame old), `keep` ones never. What `behind` said after
+    each frame, and the state."""
+    client = TellingClient()
+    client.late = set(late)
+    client.keep = set(keep)
+    state = self.make(spec_for(STATEFUL), client)
+    state.rules = rules
+    behind = []
+    for _ in range(n):
+      state.v_ego = v_ego
+      self.frames(state, 1)
+      behind.append(state.behind)
+    return behind, state
+
+  def test_the_strict_rules_are_upstreams_by_default(self):
+    state = self.make(spec_for(STATEFUL), FakeClient())
+    self.assertIsNone(state.rules)
+    self.assertEqual(model_state.strict().proving, model_state.PROVING_FRAMES)
+
+  def test_a_phone_warming_up_is_not_behind(self):
+    # frames 2-6 held after an idle wait, then on time: every join handed back
+    # at frame 4 when only 3 settled
+    n = model_state.WIFI.proving + 5
+    self.assertEqual(self.driving(n, keep={2, 3, 4, 5, 6})[0], [None] * n)
+
+  # Under WIFI the first frame of a run of held frames publishes a plan one
+  # frame old and is no hold: a run of n held frames counts n - 1.
+
+  def test_a_few_holds_in_the_proof_are_forgiven_but_not_one_more(self):
+    k, allowed = model_state.WIFI.settling, model_state.WIFI.proving_allowed
+    pairs = [(k + 2 + 4 * i, k + 3 + 4 * i) for i in range(allowed + 1)]
+    forgiven = {f for pair in pairs[:allowed] for f in pair}
+    n = model_state.WIFI.proving + 5
+    self.assertEqual(self.driving(n, keep=forgiven)[0], [None] * n)
+    last = pairs[allowed][1]
+    behind = self.driving(last, keep=forgiven | set(pairs[allowed]))[0]
+    self.assertEqual(behind[:-1], [None] * (last - 1))
+    self.assertEqual(behind[-1], f'held frame {last} of the first {model_state.WIFI.proving}')
+
+  def test_holds_in_a_row_in_the_proof_are_behind(self):
+    k, run = model_state.WIFI.settling + 4, model_state.WIFI.proving_in_a_row
+    last = k + run
+    behind = self.driving(last, keep=set(range(k, last + 1)))[0]
+    self.assertEqual(behind[:-1], [None] * (last - 1))
+    self.assertEqual(behind[-1], f'held frame {last} of the first {model_state.WIFI.proving}')
+
+  def test_below_60_more_holds_in_a_row_are_allowed(self):
+    start = model_state.WIFI.proving + 1
+    slow = model_state.WIFI.in_a_row_slow
+    last = start + slow
+    behind, _ = self.driving(last, keep=set(range(start, last + 1)), v_ego=10.0)
+    self.assertEqual(behind[:-1], [None] * (last - 1), 'past the strict run, still driving')
+    self.assertEqual(behind[-1], f'held {slow} frames in a row')
+
+  def test_at_60_and_over_and_unknown_the_strict_run_holds(self):
+    start, strict = model_state.WIFI.proving + 1, model_state.WIFI.in_a_row
+    last = start + strict
+    for v in (60 / 3.6, None):
+      with self.subTest(v_ego=v):
+        behind, _ = self.driving(last, keep=set(range(start, last + 1)), v_ego=v)
+        self.assertEqual(behind[-1], f'held {strict} frames in a row')
+
+  def test_plans_one_frame_old_are_not_holds(self):
+    # over half the replies back one frame late, read by the next frame's
+    # drain: the plan published is one frame old, every frame
+    n = model_state.WIFI.proving + 3 * model_state.WIFI.allowed_slow
+    behind, state = self.driving(n, late=set(range(2, n + 1)), v_ego=25.0)
+    self.assertEqual(behind, [None] * n)
+    self.assertEqual(state.trips.held, n - 1, 'still counted as held for the leave')
+
+  def test_without_the_rule_the_same_plans_are_holds(self):
+    n = 1 + model_state.HOLDS_IN_A_ROW
+    rules = dataclasses.replace(model_state.WIFI, settling=0, proving=0, one_late_is_on_time=False)
+    behind, _ = self.driving(n, late=set(range(2, n + 1)), v_ego=25.0, rules=rules)
+    self.assertEqual(behind[-1], f'held {model_state.HOLDS_IN_A_ROW} frames in a row')
+
+  def test_a_plan_whose_age_is_unknown_is_a_hold(self):
+    n = 1 + model_state.HOLDS_IN_A_ROW
+    client = FakeClient()   # no last_frame_id
+    client.late = set(range(2, n + 1))
+    state = self.make(spec_for(STATEFUL), client)
+    state.rules = dataclasses.replace(model_state.WIFI, settling=0, proving=0)
+    for _ in range(n):
+      self.frames(state, 1)
+    self.assertEqual(state.behind, f'held {model_state.HOLDS_IN_A_ROW} frames in a row')
+
+
+class TestUnused(ModelStateTest):
+  """A frame run behind the small model (joining's shadow) never waits past
+  the hold, not even the first, and gives None when it has nothing."""
+
+  def test_an_unused_frame_never_waits_past_the_hold_even_first(self):
+    client = FakeClient()
+    client.late = {1}
+    state = self.make(spec_for(STATEFUL), client)
+    bufs = {k: SimpleNamespace(data=np.zeros(8, np.uint8)) for k in ('img', 'big_img')}
+    inputs = {'desire_pulse': np.zeros(8, np.float32), 'traffic_convention': np.array([1, 0], np.float32),
+              'action_t': np.array([0.1, 0.2], np.float32)}
+    tfm = {'img': np.eye(3), 'big_img': np.eye(3)}
+    state.prepare(bufs, tfm, inputs)
+    state.send()
+    self.assertIsNone(state.end(None, unused=True), 'nothing back and nothing to hold')
+    self.assertIsNotNone(client.holds[0], 'it held rather than waited')
+    self.assertGreaterEqual(client.holds[0], 0.0)
+    state.prepare(bufs, tfm, inputs)
+    state.send()
+    self.assertIsNotNone(state.end(None, unused=True), "the next frame's drain read the first's reply")
+
+  def test_a_used_first_frame_still_waits(self):
+    client = FakeClient()
+    state = self.make(spec_for(STATEFUL), client)
+    self.frames(state, 1)
+    self.assertEqual(client.holds, [None])
+
+
+class TestPipelined(ModelStateTest):
+  """model_state.PIPELINE_SHIFT: each frame publishes the previous frame's
+  answer, asked for that much later."""
+
+  def pipelined(self, face=fakes.FACE):
+    client = TellingClient()
+    state = model_state.JetlinkModelState(client, spec_for(STATEFUL), FakeWarp(np.zeros(np.prod(spec_for(STATEFUL).warped_shape), np.uint8)),
+                                          face=face, log=self.log, event=lambda name, **fields: None,
+                                          rules=model_state.WIFI, pipeline=True)
+    return state, client
+
+  def test_off_by_default(self):
+    _, state, _, _ = self.run_frames(STATEFUL, 1)
+    self.assertFalse(state.pipeline)
+    np.testing.assert_allclose(state.npy['action_t'].ravel(), [0.1, 0.2])
+
+  def test_a_frame_publishes_the_previous_answer_without_waiting_for_its_own(self):
+    state, client = self.pipelined()
+    self.frames(state, 6)
+    self.assertEqual(client.holds, [None], 'only the first, with nothing to publish, waits for its own')
+    self.assertEqual(client._in_flight, [6], 'its own answer is the next frame\'s')
+    self.assertEqual(client.last_frame_id, 5)
+    self.assertFalse(state.held)
+    self.assertIsNone(state.behind)
+    self.assertEqual(state.trips.held, 0)
+
+  def test_the_previous_answer_is_waited_for_within_the_hold(self):
+    state, client = self.pipelined()
+    client.keep = {3}   # not back by frame 4's drain, back within its hold
+    end = client.infer_end
+
+    def arrives(seq, hold=None):
+      client.keep.discard(seq)
+      return end(seq, hold)
+    client.infer_end = arrives
+    self.frames(state, 4)
+    self.assertIsNotNone(client.holds[-1])
+    self.assertGreaterEqual(client.holds[-1], 0.0)
+    self.assertLessEqual(client.holds[-1], model_state.PIPELINE_HOLD, 'the shorter pipelined hold, not HOLD_FRAME')
+    self.assertEqual(client.last_frame_id, 3)
+    self.assertFalse(state.held)
+
+  def test_an_answer_two_frames_old_is_held(self):
+    state, client = self.pipelined()
+    client.keep = {3}   # never back
+    self.frames(state, 4)
+    self.assertTrue(state.held)
+    self.assertEqual(state.trips.held, 1)
+
+  def test_the_status_margin_is_the_answers_round_trip_not_the_wait(self):
+    # drive 2026-12-15: a pipelined frame's own wait (at most PIPELINE_HOLD)
+    # put the margin at ~49 ms while 90 ms round trips handed back
+    client = TimingClient(rtt=0.090)
+    state = model_state.JetlinkModelState(client, spec_for(STATEFUL), FakeWarp(np.zeros(np.prod(spec_for(STATEFUL).warped_shape), np.uint8)),
+                                          face=fakes.FACE, log=self.log, event=lambda name, **fields: None,
+                                          rules=model_state.WIFI, pipeline=True)
+    self.frames(state, 10)
+    st = state.hold_status()
+    self.assertGreaterEqual(st['p50_ms'], 90.0)
+    self.assertLess(st['p50_ms'], 95.0)
+    self.assertLess(st['margin_ms'], 0.0, 'past the 80 ms a pipelined answer has')
+
+  def test_a_held_pipelined_frame_counts_as_past_the_hold_line(self):
+    state, client = self.pipelined()
+    client.keep = {3}   # never back
+    with mock.patch.object(model_state.time, 'perf_counter', side_effect=itertools.count(0.0, 0.025)):
+      self.frames(state, 4)
+    st = state.hold_status()
+    self.assertGreater(st['max_ms'], st['hold_ms'])
+
+  def test_a_hand_back_logs_the_black_box_once_with_the_phones_state(self):
+    state, client = self.pipelined()
+    client.last_state = {'app': 'front', 'carplay': 'back', 'thermal': 'fair', 'gpu_temp': 40, 'recv_max_ms': 31.5, 'rcv_wnd_min_kb': 12}
+    samples = iter(range(1000))
+    client.t = SimpleNamespace(link_sample=lambda: (180_000, 0, 120, 0, 10 + next(samples), 45, 60, 14_000))
+    client.keep = set(range(3, 200))   # never back again
+    self.frames(state, 60)
+    self.assertTrue(state.behind)
+    boxes = [m for m in self.log.lines() if 'blackbox' in m]
+    self.assertEqual(len(boxes), 1, 'once per model state')
+    box = boxes[0]
+    self.assertIn('(held frame 43 of the first 55)', box, 'at the first frame behind')
+    self.assertIn('app=front carplay=back thermal=fair recv_max_ms=31.5 rcv_wnd_min_kb=12', box)
+    self.assertNotIn('gpu_temp', box)
+    rows = box.split(': ', 1)[1].split(' | ')
+    self.assertLessEqual(len(rows), model_state.BLACKBOX_FRAMES)
+    self.assertRegex(rows[-1], r'^\d+H\d+ g\d+ w\d+ s\d+ o175 i0 u120 l0 r1 a45 d60 t14$')
+    from jetlink.openpilot import blackbox_file
+    blackbox_file.FILE.start()
+    blackbox_file.FILE.flush()
+    (day,) = os.listdir(blackbox_file.FILE.directory)
+    self.assertIn('blackbox (held frame 43', open(os.path.join(blackbox_file.FILE.directory, day)).read())
+
+  def test_a_box_without_a_socket_sample_still_says_the_frames(self):
+    box = model_state.BlackBox()
+    box.note(7, False, True, 2, 1.0, 1.03, 9000, None)
+    self.assertEqual(list(box.rows), ['7H2S g0 w30 s9'])
+
+  def test_a_held_plan_is_read_as_far_along_as_it_is_old(self):
+    seen = []
+    face = dataclasses.replace(fakes.FACE, get_action_from_model=lambda *args: seen.append(args))
+    state, client = self.pipelined(face)
+    client.keep = {3}   # never back: frame 4 publishes frame 2's answer
+    self.frames(state, 4)
+    self.assertEqual(state.plan_age, 2)
+    state.get_action_from_model('out', 'prev', 0.2, 0.3, 10.0)
+    self.assertAlmostEqual(seen[-1][2], 0.3)
+    self.assertAlmostEqual(seen[-1][3], 0.4)
+
+  def test_an_answer_back_on_time_is_read_one_frame_along_again(self):
+    state, client = self.pipelined()
+    client.keep = {3}
+    self.frames(state, 4)
+    client.keep = set()
+    self.frames(state, 2)
+    self.assertEqual(state.plan_age, 1)
+
+  def test_how_far_along_a_held_plan_is_read_is_bounded(self):
+    state, client = self.pipelined()
+    client.keep = set(range(3, 40))
+    self.frames(state, 30)
+    self.assertEqual(state.plan_age, model_state.MAX_PLAN_AGE)
+
+  def test_the_model_is_asked_for_its_action_a_frame_later(self):
+    state, client = self.pipelined()
+    self.frames(state, 2)
+    np.testing.assert_allclose(state.npy['action_t'].ravel(), [0.15, 0.25], rtol=1e-6)
+
+  def test_the_plan_is_read_a_frame_further_along(self):
+    seen = []
+    face = dataclasses.replace(fakes.FACE, get_action_from_model=lambda *args: seen.append(args))
+    state, _ = self.pipelined(face)
+    state.get_action_from_model('out', 'prev', 0.2, 0.3, 10.0)
+    self.assertEqual(seen[0][0:2], ('out', 'prev'))
+    self.assertAlmostEqual(seen[0][2], 0.25)
+    self.assertAlmostEqual(seen[0][3], 0.35)
+    self.assertEqual(seen[0][4], 10.0)
+
+
+class TestPerFrame(ModelStateTest):
+  """model_state.ADAPTIVE_HOLD (pipeline mode 'auto'): each frame its own
+  answer when it is back in time, else the newest, read further along."""
+
+  def per_frame(self, face=fakes.FACE):
+    client = TellingClient()
+    state = model_state.JetlinkModelState(client, spec_for(STATEFUL), FakeWarp(np.zeros(np.prod(spec_for(STATEFUL).warped_shape), np.uint8)),
+                                          face=face, log=self.log, event=lambda name, **fields: None,
+                                          rules=model_state.WIFI, adaptive=True)
+    return state, client
+
+  def test_a_frame_on_time_publishes_its_own_answer_as_it_is(self):
+    seen = []
+    face = dataclasses.replace(fakes.FACE, get_action_from_model=lambda *args: seen.append(args))
+    state, client = self.per_frame(face)
+    self.frames(state, 4)
+    self.assertFalse(state.pipeline)
+    self.assertEqual(client.last_frame_id, 4)
+    self.assertEqual(client._in_flight, [])
+    self.assertEqual(state.plan_age, 0)
+    self.assertFalse(state.held)
+    state.get_action_from_model('out', 'prev', 0.2, 0.3, 10.0)
+    self.assertAlmostEqual(seen[-1][2], 0.2)
+    self.assertAlmostEqual(seen[-1][3], 0.3)
+    self.assertTrue(self.log.has('per frame', 'warning'))
+
+  def test_it_waits_for_its_own_answer_no_longer_than_its_hold(self):
+    state, client = self.per_frame()
+    self.frames(state, 3)
+    self.assertIsNone(client.holds[0], 'the first, with nothing to publish, waits')
+    for hold in client.holds[1:]:
+      self.assertLessEqual(hold, model_state.ADAPTIVE_HOLD)
+      self.assertGreater(hold, model_state.ADAPTIVE_HOLD - 0.02)
+    self.assertLess(model_state.ADAPTIVE_HOLD, model_state.HOLD_FRAME, 'room for modeld: no dropped camera frame')
+
+  def test_a_late_frame_publishes_the_previous_answer_a_frame_further_along_and_is_not_behind(self):
+    seen = []
+    face = dataclasses.replace(fakes.FACE, get_action_from_model=lambda *args: seen.append(args))
+    state, client = self.per_frame(face)
+    self.frames(state, 30)
+    client.late = {31}   # frame 31's answer misses its hold, read by frame 32
+    self.frames(state, 1)
+    self.assertTrue(state.held)
+    self.assertEqual(state.plan_age, 1)
+    self.assertIsNone(state.behind, 'one frame late is on time (WIFI rules)')
+    state.get_action_from_model('out', 'prev', 0.2, 0.3, 10.0)
+    self.assertAlmostEqual(seen[-1][2], 0.25)
+    self.assertAlmostEqual(seen[-1][3], 0.35)
+    client.late = set()
+    self.frames(state, 1)
+    self.assertFalse(state.held)
+    self.assertEqual(state.plan_age, 0, 'fresh again once its own is back')
+    self.assertEqual(client.last_frame_id, 32)
+
+  def test_the_phone_is_told_the_per_frame_hold(self):
+    state, client = self.per_frame()
+    self.frames(state, 3)
+    st = state.hold_status()
+    self.assertEqual(st['hold_ms'], round((model_state.SLOW_FRAME + model_state.ADAPTIVE_HOLD) * 1e3, 1))
+    self.assertTrue(st['per_frame'])
+    self.assertEqual(st['fresh_pct'], 100.0)
+    self.assertTrue(st['auto'])
+    self.assertFalse(st['pipelined'])
+
+  def test_a_frame_late_by_one_is_inside_the_margin_and_not_fresh(self):
+    # 2026-12-15: every late frame showed at 41 of a 40 ms line, the gauge red
+    # with no hold at all
+    state, client = self.per_frame()
+    self.frames(state, 4)
+    client.late = {5, 6, 7, 8}
+    self.frames(state, 4)
+    st = state.hold_status()
+    self.assertLess(st['max_ms'], st['hold_ms'])
+    self.assertEqual(st['fresh_pct'], 50.0)
+
+  def test_pipelined_wins_over_per_frame(self):
+    client = TellingClient()
+    state = model_state.JetlinkModelState(client, spec_for(STATEFUL), FakeWarp(np.zeros(np.prod(spec_for(STATEFUL).warped_shape), np.uint8)),
+                                          face=fakes.FACE, log=self.log, event=lambda name, **fields: None,
+                                          rules=model_state.WIFI, pipeline=True, adaptive=True)
+    self.assertFalse(state.adaptive)
+
+
+class TimingClient(TellingClient):
+  """A TellingClient that notes a round trip of `rtt` s for every answer, as
+  JetlinkClient._note_rtt does."""
+
+  def __init__(self, rtt: float = 0.020):
+    super().__init__()
+    self.rtt = rtt
+    self.last_rtt = 0.0
+    self.rtt_count = 0
+
+  def _noted(self, n: int) -> None:
+    for _ in range(n):
+      self.last_rtt, self.rtt_count = self.rtt, self.rtt_count + 1
+
+  def infer_end(self, seq, hold=None):
+    out = super().infer_end(seq, hold)
+    self._noted(out is not None)
+    return out
+
+  def drain(self):
+    taken = super().drain()
+    self._noted(taken)
+    return taken
+
+
+class TestAutoPipeline(ModelStateTest):
+  """model_state.AutoPipeline: pipelined only while the phone is slow."""
+
+  FAST = dict(DWELL=0.0, DOWN_FRAMES=10, DOWN_QUIET=0.0)
+
+  def auto(self, client):
+    spec = spec_for(STATEFUL)
+    return model_state.JetlinkModelState(client, spec, FakeWarp(np.zeros(np.prod(spec.warped_shape), np.uint8)),
+                                         face=fakes.FACE, log=self.log,
+                                         event=lambda name, **fields: self.events.append((name, fields)),
+                                         rules=model_state.WIFI, pipeline=True, auto_pipeline=True)
+
+  def test_it_starts_pipelined_and_a_fast_phone_goes_fresh(self):
+    client = TimingClient(rtt=0.020)
+    with mock.patch.multiple(model_state.AutoPipeline, **self.FAST):
+      state = self.auto(client)
+      self.assertTrue(state.pipeline)
+      self.frames(state, 14)
+    self.assertFalse(state.pipeline)
+    self.assertEqual([f['pipelined'] for name, f in self.events if name == 'jetlinkPipeline'], [False])
+    np.testing.assert_allclose(state.npy['action_t'].ravel(), [0.1, 0.2], err_msg='fresh: asked for no later')
+    self.assertEqual(state.trips.held, 0)
+    self.assertTrue(state.hold_status()['auto'])
+
+  def test_a_slow_phone_stays_pipelined(self):
+    client = TimingClient(rtt=0.045)
+    with mock.patch.multiple(model_state.AutoPipeline, **self.FAST):
+      state = self.auto(client)
+      self.frames(state, 30)
+    self.assertTrue(state.pipeline)
+    self.assertFalse([e for e in self.events if e[0] == 'jetlinkPipeline'])
+
+  def test_held_frames_while_fresh_go_pipelined_again(self):
+    client = TimingClient(rtt=0.020)
+    with mock.patch.multiple(model_state.AutoPipeline, **self.FAST):
+      state = self.auto(client)
+      self.frames(state, 14)
+      self.assertFalse(state.pipeline)
+      client.late = {16, 17}
+      self.frames(state, 4)
+    self.assertTrue(state.pipeline)
+    self.assertEqual([f['pipelined'] for name, f in self.events if name == 'jetlinkPipeline'], [False, True])
+    self.assertIsNone(state.behind, 'two held frames are not a hand back')
+    self.frames(state, 3)
+    self.assertTrue(state.pipeline)
+
+  def test_without_auto_nothing_switches(self):
+    client = TimingClient(rtt=0.020)
+    spec = spec_for(STATEFUL)
+    with mock.patch.multiple(model_state.AutoPipeline, **self.FAST):
+      state = model_state.JetlinkModelState(client, spec, FakeWarp(np.zeros(np.prod(spec.warped_shape), np.uint8)),
+                                            face=fakes.FACE, log=self.log, event=lambda name, **fields: None,
+                                            rules=model_state.WIFI, pipeline=True)
+      self.frames(state, 20)
+    self.assertTrue(state.pipeline)
+
+
+class TestAutoPipelineRules(unittest.TestCase):
+  def test_up_on_a_slow_p90(self):
+    a = model_state.AutoPipeline(0.0)
+    for i in range(model_state.AutoPipeline.UP_FRAMES):
+      a.note(0.030 if i % 5 else 0.050, False, i * 0.05)
+    self.assertIn('p90', a.decide(False, 2.0))
+
+  def test_not_up_when_quick(self):
+    a = model_state.AutoPipeline(0.0)
+    for i in range(model_state.AutoPipeline.UP_FRAMES):
+      a.note(0.030, False, i * 0.05)
+    self.assertIsNone(a.decide(False, 2.0))
+
+  def test_down_waits_for_the_dwell_and_a_quiet_spell(self):
+    a = model_state.AutoPipeline(0.0)
+    n = model_state.AutoPipeline.DOWN_FRAMES
+    for i in range(n):
+      a.note(0.025, i == n - 1, i * 0.05)
+    t = n * 0.05
+    self.assertIsNone(a.decide(True, t), 'a held frame just now')
+    self.assertIsNone(a.decide(True, 1.0), 'inside the dwell')
+    a2 = model_state.AutoPipeline(0.0)
+    for i in range(n):
+      a2.note(0.025, False, i * 0.05)
+    self.assertIsNotNone(a2.decide(True, max(t, model_state.AutoPipeline.DWELL)))

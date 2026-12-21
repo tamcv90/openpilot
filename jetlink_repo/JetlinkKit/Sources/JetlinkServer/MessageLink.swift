@@ -23,12 +23,35 @@ public protocol MessageLink: AnyObject, Sendable {
   func shutdown()
   func close()
   /// A port and a new token for frames as datagrams, or nil where the link
-  /// has none: only a phone's cable (`TCPTransport.offerDatagrams`).
-  func offerDatagrams() -> (port: UInt16, token: UInt32)?
+  /// has none: a phone's cable, or its Wi-Fi when `wifi`
+  /// (`TCPTransport.offerDatagrams`).
+  func offerDatagrams(wifi: Bool) -> (port: UInt16, token: UInt32)?
+  /// This end's own IPv4 address on a TCP link, for the link event
+  /// (`LinkEvent.local`); nil over USB.
+  var localAddress: String? { get }
+  /// Is input already waiting to be read, this moment? For FrameTiming only.
+  var inputWaiting: Bool { get }
+  /// The socket's receive side now, for PhoneTiming; nil where there is none.
+  var socketReceive: SocketReceive? { get }
+}
+
+/// A TCP socket's receive side at one moment (PhoneTiming).
+public struct SocketReceive: Sendable {
+  /// Bytes read into the socket but not yet by the app.
+  public var waitingBytes: Int
+  /// The window this end advertises, in bytes.
+  public var windowBytes: Int
+  /// SO_RCVBUF as the kernel has it.
+  public var bufferBytes: Int
+  /// The kernel's smoothed RTT for this connection, ms.
+  public var srttMs: Int
 }
 
 extension MessageLink {
-  public func offerDatagrams() -> (port: UInt16, token: UInt32)? { nil }
+  public func offerDatagrams(wifi: Bool) -> (port: UInt16, token: UInt32)? { nil }
+  public var localAddress: String? { nil }
+  public var inputWaiting: Bool { false }
+  public var socketReceive: SocketReceive? { nil }
 
   public func send(_ type: Wire.Msg, seq: UInt32, parts: [UnsafeRawBufferPointer] = [], flags: Wire.Flag = []) throws {
     try parts.withUnsafeBufferPointer { try sendParts(type, seq: seq, parts: $0, flags: flags) }
@@ -60,5 +83,7 @@ func withBuffers<R>(_ data: [Data], _ body: ([UnsafeRawBufferPointer]) throws ->
 
 extension TCPTransport: MessageLink {
   public var medium: LinkMedium? { LinkMedium(tcpPeer: peer) }
+  public var localAddress: String? { localIPv4 }
+  public var inputWaiting: Bool { readable }
   public var connectsOnOpen: Bool { true }
 }

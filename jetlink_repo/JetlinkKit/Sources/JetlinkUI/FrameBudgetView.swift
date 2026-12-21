@@ -9,13 +9,27 @@
   public struct FrameBudgetView: View {
     let stats: StatsEvent
     let history: [StatsSample]
+    let holdMs: Double
 
-    public init(stats: StatsEvent, history: [StatsSample]) {
+    public init(stats: StatsEvent, history: [StatsSample], holdMs: Double = FrameBudgetView.holdMs) {
       self.stats = stats
       self.history = history
+      self.holdMs = holdMs
     }
 
     public nonisolated static let budgetMs = 50.0
+    /// The comma's hold mark when it does not pipeline (HOLD_FRAME, 46 ms):
+    /// the phone's estimate when the comma sends no HOLD_STATUS. The comma
+    /// counts it from its warp start, a few ms before the request leaves.
+    public nonisolated static let holdMs = 46.0
+    /// The hold mark when the comma pipelines (the app's Pipelined setting,
+    /// sent in HELLO_RESP): its 50 ms slow frame plus a 30 ms pipeline hold.
+    public nonisolated static let pipelinedHoldMs = 80.0
+
+    /// The hold mark the phone's estimate is measured against.
+    public nonisolated static func holdMs(pipelined: Bool) -> Double {
+      pipelined ? pipelinedHoldMs : holdMs
+    }
     /// Less room than this at p99 reads as tight: the comma's own work and the
     /// transfer to the Mac come out of the same 50 ms, and are not measured here.
     public nonisolated static let tightMs = 10.0
@@ -34,13 +48,13 @@
     }
 
     private var headline: some View {
-      let room = Room(headroomMs: FrameBudgetView.budgetMs - stats.servedMs.p99)
+      let room = Room(headroomMs: holdMs - stats.replyTimeMs.p99)
       return HStack(alignment: .firstTextBaseline) {
         VStack(alignment: .leading, spacing: 4) {
-          Text(FrameBudgetView.headroomText(p99: stats.servedMs.p99))
+          Text(FrameBudgetView.headroomText(p99: stats.replyTimeMs.p99, holdMs: holdMs))
             .font(.title2.weight(.semibold))
           Label {
-            Text("\(room.title) · P99 of \(Int(FrameBudgetView.budgetMs)) ms")
+            Text("\(room.title) · reply P99 under \(Int(holdMs)) ms")
               .foregroundStyle(.secondary)
           } icon: {
             Image(systemName: room.symbol)
@@ -50,8 +64,8 @@
         }
         Spacer()
         VStack(alignment: .trailing, spacing: 2) {
-          Text("Avg \(FrameBudgetView.ms(stats.servedMs.mean))")
-          Text("P99 \(FrameBudgetView.ms(stats.servedMs.p99)) · Max \(FrameBudgetView.ms(stats.servedMs.max))")
+          Text("Avg \(FrameBudgetView.ms(stats.replyTimeMs.mean))")
+          Text("P99 \(FrameBudgetView.ms(stats.replyTimeMs.p99)) · Max \(FrameBudgetView.ms(stats.replyTimeMs.max))")
             .foregroundStyle(.secondary)
         }
         .font(.callout)
@@ -60,8 +74,8 @@
     }
 
     /// "18.4 ms headroom", or "3.2 ms over" once p99 is past the budget.
-    public nonisolated static func headroomText(p99: Double) -> String {
-      let room = budgetMs - p99
+    public nonisolated static func headroomText(p99: Double, holdMs: Double = FrameBudgetView.holdMs) -> String {
+      let room = holdMs - p99
       return room >= 0 ? "\(ms(room)) headroom" : "\(ms(-room)) over"
     }
 
@@ -72,10 +86,12 @@
     public enum Room: Equatable, Sendable {
       case plenty, tight, over
 
-      public init(headroomMs: Double) {
+      /// Tight under `tightMs`: 10 for the phone's estimate, 5 for the
+      /// comma's own margin (HoldStatus.tightMs).
+      public init(headroomMs: Double, tightMs: Double = FrameBudgetView.tightMs) {
         if headroomMs < 0 {
           self = .over
-        } else if headroomMs < FrameBudgetView.tightMs {
+        } else if headroomMs < tightMs {
           self = .tight
         } else {
           self = .plenty
@@ -194,12 +210,12 @@
           }
 
           marker(at: x(FrameBudgetView.budgetMs), width: 1, color: .primary.opacity(0.55))
-          marker(at: x(stats.servedMs.p99), width: 2, color: .primary)
+          marker(at: x(stats.replyTimeMs.p99), width: 2, color: .primary)
           Text("P99")
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize()
-            .position(x: x(stats.servedMs.p99), y: top / 2 - 2)
+            .position(x: x(stats.replyTimeMs.p99), y: top / 2 - 2)
 
           ForEach(FrameStageBar.ticks(scale), id: \.self) { tick in
             Text(tick == FrameBudgetView.budgetMs ? "\(Int(tick)) ms" : "\(Int(tick))")
@@ -248,7 +264,7 @@
 
     /// The budget with room after it, or further when the frames run past it.
     static func domainMax(_ stats: StatsEvent) -> Double {
-      max(FrameBudgetView.budgetMs * 1.1, stats.servedMs.p99 * 1.08, stats.servedMs.mean * 1.08)
+      max(FrameBudgetView.budgetMs * 1.1, stats.replyTimeMs.p99 * 1.08, stats.replyTimeMs.mean * 1.08)
     }
 
     /// Every 10 ms from zero, as far as the bar goes.
@@ -258,7 +274,7 @@
 
     private var accessibilityText: String {
       let parts = segments.map { "\($0.stage.title) \(FrameBudgetView.ms($0.end - $0.start))" }
-      return "Frame time by stage: " + parts.joined(separator: ", ") + ". p99 \(FrameBudgetView.ms(stats.servedMs.p99)) of \(Int(FrameBudgetView.budgetMs)) ms."
+      return "Frame time by stage: " + parts.joined(separator: ", ") + ". p99 \(FrameBudgetView.ms(stats.replyTimeMs.p99)) of \(Int(FrameBudgetView.budgetMs)) ms."
     }
   }
 
@@ -349,13 +365,13 @@
         ForEach(history) { sample in
           AreaMark(
             x: .value("Seconds", seconds(sample)),
-            yStart: .value("Mean", clamped(sample.stats.servedMs.mean)),
-            yEnd: .value("p99", clamped(sample.stats.servedMs.p99))
+            yStart: .value("Mean", clamped(sample.stats.replyTimeMs.mean)),
+            yEnd: .value("p99", clamped(sample.stats.replyTimeMs.p99))
           )
           .foregroundStyle(Color.primary.opacity(0.12))
         }
         ForEach(history) { sample in
-          LineMark(x: .value("Seconds", seconds(sample)), y: .value("Mean", clamped(sample.stats.servedMs.mean)))
+          LineMark(x: .value("Seconds", seconds(sample)), y: .value("Mean", clamped(sample.stats.replyTimeMs.mean)))
             .foregroundStyle(Color.primary)
             .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
         }
@@ -368,7 +384,7 @@
               .foregroundStyle(.secondary)
           }
         ForEach(overBudget) { sample in
-          PointMark(x: .value("Seconds", seconds(sample)), y: .value("Worst frame", clamped(sample.stats.servedMs.max)))
+          PointMark(x: .value("Seconds", seconds(sample)), y: .value("Worst frame", clamped(sample.stats.replyTimeMs.max)))
             .foregroundStyle(Color.red)
             .symbolSize(50)
         }
@@ -408,7 +424,7 @@
     }
 
     private func readout(_ sample: StatsSample) -> some View {
-      let served = sample.stats.servedMs
+      let served = sample.stats.replyTimeMs
       return VStack(alignment: .leading, spacing: 2) {
         Text(FrameTimeChart.agoText(-seconds(sample)))
           .foregroundStyle(.secondary)
@@ -428,7 +444,7 @@
     }
 
     private var overBudget: [StatsSample] {
-      history.filter { $0.stats.servedMs.max > FrameBudgetView.budgetMs }
+      history.filter { $0.stats.replyTimeMs.max > FrameBudgetView.budgetMs }
     }
 
     private var selected: StatsSample? {
@@ -438,7 +454,7 @@
 
     /// Room above the budget, and above the highest p99 when that is higher.
     private var yMax: Double {
-      let top = history.map(\.stats.servedMs.p99).max() ?? 0
+      let top = history.map(\.stats.replyTimeMs.p99).max() ?? 0
       return max(FrameBudgetView.budgetMs * 1.2, (top * 1.1 / 10).rounded(.up) * 10)
     }
 

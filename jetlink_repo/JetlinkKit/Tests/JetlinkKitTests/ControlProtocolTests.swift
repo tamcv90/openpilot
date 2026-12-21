@@ -90,3 +90,28 @@ struct ControlProtocolTests {
     #expect(report.text.contains("over 35 ms: 3"))
   }
 }
+
+/// Frame latency in the stats event, and an older server without it.
+struct StatsLatencyTests {
+  @Test("An older stats event has no frame latency, and its latency is the served time")
+  func olderEvent() throws {
+    let json = #"{"frames":1,"fps":20,"servedMs":{"mean":4,"p99":5,"max":6},"stagesMs":{"queue":1,"gpu":2,"other":0.5,"send":0.5},"slow":0,"windowS":10}"#
+    let event = try JSONDecoder().decode(StatsEvent.self, from: Data(json.utf8))
+    #expect(event.frameMs == nil)
+    #expect(event.replyTimeMs == StatsEvent.Total(mean: 4, p99: 5, max: 6))
+    #expect(event.frameLatencyMs == event.replyTimeMs)
+  }
+
+  @Test("Frame latency and reply time round-trip, and the Headroom is measured on the reply time")
+  func roundTrip() throws {
+    let event = StatsEvent(
+      frames: 1, fps: 20, servedMs: .init(mean: 4, p99: 5, max: 6), stagesMs: .init(queue: 1, gpu: 2, other: 0.5, send: 0.5), slow: 0,
+      windowS: 10, frameMs: .init(mean: 30, p99: 36, max: 40),
+      frameStagesMs: .init(pieces: 5, vision: 20, request: 0.5, lock: 0.1, model: 3.4, send: 1), replyMs: .init(mean: 4.5, p99: 6, max: 7))
+    let back = try JSONDecoder().decode(StatsEvent.self, from: JSONEncoder().encode(event))
+    #expect(back == event)
+    // the Headroom is on the reply time; frame latency is for diagnosis
+    #expect(back.replyTimeMs.p99 == 6)
+    #expect(back.frameLatencyMs.p99 == 36)
+  }
+}

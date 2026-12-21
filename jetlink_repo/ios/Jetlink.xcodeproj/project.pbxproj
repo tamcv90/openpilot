@@ -9,62 +9,148 @@
 /* Begin PBXBuildFile section */
 		0272E33923343CB072D9273B /* LogsScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86FE22C9FCEB4AE5394474E7 /* LogsScreen.swift */; };
 		15023ACD3AC6BCE6E2D2CD0A /* JetlinkKit in Frameworks */ = {isa = PBXBuildFile; productRef = EE168AFAF92FF522E4DD799C /* JetlinkKit */; };
+		199830FB0033028ECB0079AC /* TouchObserver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 145EEFFCD61962665D69C402 /* TouchObserver.swift */; };
 		19B4F58262E92BFF0D8E1DAC /* DeviceHealth.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97D183B499FE3A9E2A1F1C6C /* DeviceHealth.swift */; };
 		1D0A668C1539B8689D46AE98 /* StatusScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2DF5CD5EDD3C0D6A4DBAF03F /* StatusScreen.swift */; };
 		21FA66960B064655822E91A9 /* USBSpeedGuide.swift in Sources */ = {isa = PBXBuildFile; fileRef = 307335BF2002E595A3A053AD /* USBSpeedGuide.swift */; };
+		22558B654E04BEE0764BB918 /* JetlinkActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A28CC0ED47A1CD8B723D2DF /* JetlinkActivity.swift */; };
+		232BD8658074A31B15FD0011 /* AppTelemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB4B3851C82B8F85C46181E8 /* AppTelemetry.swift */; };
+		31A9C15A7B1593D54531BD5F /* PowerMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24EE85EAF32CF87051CCEBA7 /* PowerMonitor.swift */; };
 		343E2DEDC2FA6A0FA1C3CD9F /* SettingsScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA25A3A098F7C2EDFC752AA6 /* SettingsScreen.swift */; };
 		3621BC8C8E848D685FB21407 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BBD8FD990F83901290E13A3 /* RootView.swift */; };
+		40317D065FC35537B2A76431 /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 2D9AA16D4EE862FB9C377DFF /* SwiftUI.framework */; };
+		4D57B76488718AEB4E89AC8A /* WidgetKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6C35C8D7018D5E821865A883 /* WidgetKit.framework */; };
 		4F73EECC86A909ED778A1FE6 /* NetworkInterfaces.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B61B41EBDB9F3F6A507D23F /* NetworkInterfaces.swift */; };
 		5AA1F48F85AC0413344622A8 /* StatusState.swift in Sources */ = {isa = PBXBuildFile; fileRef = D19ACCFB7A9291A8C22640D5 /* StatusState.swift */; };
 		5B0ED2BA13F028709B8112E7 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43DBEE74070286C6D86FE93C /* AppModel.swift */; };
 		5B9AEE63E5A1029EBFC6A959 /* ConnectHelpScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3843B2EC9EF59B50A3E51E3 /* ConnectHelpScreen.swift */; };
+		624A6B2B8E52027955FAB267 /* PowerCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C1131CE8DC3FED034818CEF /* PowerCard.swift */; };
 		704C60823F8F013189311EEF /* DeviceMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = F37E4DCE1D8F75581B01BA63 /* DeviceMonitor.swift */; };
+		809E48DFE052AC02C7CB4C2B /* DriveScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = AEE789B5A22DF88F7F6055DD /* DriveScreen.swift */; };
+		8183D5DC25C2E025DE901889 /* CarPlaySceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 94C628083951BDC5CA24C6C7 /* CarPlaySceneDelegate.swift */; };
 		867D4BEC3B41AABE9BE09147 /* JetlinkPhoneApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06BC10AE5D7D06DBE4A59332 /* JetlinkPhoneApp.swift */; };
 		89984B76F7548E2CC6D912A3 /* BenchmarkScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 459618D24B415A21929758C5 /* BenchmarkScreen.swift */; };
 		94ED96F702D5DF67F92CDF54 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 2195EBEDFD0F7923BA8F565A /* PrivacyInfo.xcprivacy */; };
+		9BB01CA84BF7588CF1AA8701 /* SpeedLimitSign.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE490FB8BA2512A050795E4F /* SpeedLimitSign.swift */; };
+		9D6D09F4BD0CAD1B1377BD9E /* DriveCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D328D9B3DAF4010C8F414E0 /* DriveCards.swift */; };
+		A21C86524C60FBFFDF35161B /* BackgroundRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8BF9B165D9AB866D3CEC67ED /* BackgroundRunner.swift */; };
+		A2C45826356066ABF4E227E2 /* HandbackCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 507E43390AC3EBFEA175FAC2 /* HandbackCard.swift */; };
+		A3630F6340DD70908DBA2635 /* DriveState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EDBD3DF4966CE76EAA813F2 /* DriveState.swift */; };
 		A5E4E102CDE0D258167999C2 /* LocalNetworkAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0770C4D38956ECDB36EA481C /* LocalNetworkAccess.swift */; };
 		AB2684B23066DDD9F23FD099 /* ModelsScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = D35A2D25446BA8901A1ACC8B /* ModelsScreen.swift */; };
 		ADFB4A5A28CCC9EF06EB05C0 /* PhoneServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8965401CE0D537AAE299392 /* PhoneServer.swift */; };
+		AFB4B73EAECBC56D4224DC6D /* ProcessorComparison.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6EE9E1E4218FD579D19000B6 /* ProcessorComparison.swift */; };
+		B47F5FAF508C75615867C51D /* CarPlayDashboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = E852C49ACFEC83A40DCBC457 /* CarPlayDashboard.swift */; };
 		BC2C8BEE97C8C36333DCE538 /* JetlinkRegistry in Frameworks */ = {isa = PBXBuildFile; productRef = 274CFEF8A0044F990232F4AE /* JetlinkRegistry */; };
+		BDE5F59213C8CD9B6ACE735F /* TripsScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0705E2D7D3A626BC3B035847 /* TripsScreen.swift */; };
+		BF3CC8228329DC664BB89E12 /* WheelBadge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95DFA8E64616595C513D32B9 /* WheelBadge.swift */; };
+		C12A2474083B59BA6C15106A /* BackgroundNotice.swift in Sources */ = {isa = PBXBuildFile; fileRef = 935BAC98396D7A9A3094D151 /* BackgroundNotice.swift */; };
 		C17ECDB8A4833CBCF16B9746 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 6B71A2709AC0F259D4486CB6 /* Assets.xcassets */; };
 		C5A26CB41E0083A447B027D2 /* JetlinkORT in Frameworks */ = {isa = PBXBuildFile; productRef = 278B898DF1DED4B7671FF5F5 /* JetlinkORT */; };
+		C8F4FD23B0F61509CA7CD147 /* TripStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37D365A161D1B34C34EE9C51 /* TripStore.swift */; };
 		C97C593B2028CC112617A42C /* JetlinkServer in Frameworks */ = {isa = PBXBuildFile; productRef = 18188F707063EC9D73EC6510 /* JetlinkServer */; };
+		CC37E23F754B73B41333AD00 /* SpeedLimitSign.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE490FB8BA2512A050795E4F /* SpeedLimitSign.swift */; };
+		D459BF493C83D7107666244C /* JetlinkLiveActivity.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A72590A0B8935738E3ADD812 /* JetlinkLiveActivity.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		D670F7279D6E2E827E607299 /* JetlinkUI in Frameworks */ = {isa = PBXBuildFile; productRef = 95031BC76E32EFCF41AB88C6 /* JetlinkUI */; };
+		DD1F88820700F9DC3B0ED5A0 /* JetlinkActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A28CC0ED47A1CD8B723D2DF /* JetlinkActivity.swift */; };
 		E1F9CD7E83F269C2600CF610 /* PhoneSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = B61BCBBE9254A57B8F820C68 /* PhoneSettings.swift */; };
 		E5DB00B5FA009F7E3B0BAB9D /* HeroCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4460F447D4E35D304487C46F /* HeroCard.swift */; };
 		E7EB4D4A712E9336D41D327B /* StatusContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6054CA347A624AC4AB57AB2D /* StatusContent.swift */; };
+		E8F8608FEBE376FA007DC203 /* TripReportScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABF8562F20460CAEC475E80D /* TripReportScreen.swift */; };
+		EDE05799A0997B1DFCCA86D8 /* LiveActivityController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AD4CA6B4C464F792A156CE4 /* LiveActivityController.swift */; };
+		EF0F7DA694A7313A7B096754 /* JetlinkLiveActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 097D928EF5A601FB617FA933 /* JetlinkLiveActivity.swift */; };
 		F3C19F42C9DC07E3F2F9A31F /* Cards.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7585EEA0A0D690E6B7CAD4F /* Cards.swift */; };
+		F79F80FE5FB920BA3AB0CD11 /* CarPlayTile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C6CAA63A95CA092C579C6F7 /* CarPlayTile.swift */; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		82EDC772449C90703578DE72 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1847D87B12BF920468D8F334 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 5E14AFAA133BAD449E7B52D7;
+			remoteInfo = JetlinkLiveActivity;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		7B5982EE60EDBD348D4AA4CC /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				D459BF493C83D7107666244C /* JetlinkLiveActivity.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		0362ED2711F16456CEB6535A /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Signing.xcconfig; sourceTree = "<group>"; };
 		06BC10AE5D7D06DBE4A59332 /* JetlinkPhoneApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JetlinkPhoneApp.swift; sourceTree = "<group>"; };
+		0705E2D7D3A626BC3B035847 /* TripsScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TripsScreen.swift; sourceTree = "<group>"; };
 		0770C4D38956ECDB36EA481C /* LocalNetworkAccess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalNetworkAccess.swift; sourceTree = "<group>"; };
+		097D928EF5A601FB617FA933 /* JetlinkLiveActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JetlinkLiveActivity.swift; sourceTree = "<group>"; };
+		0A28CC0ED47A1CD8B723D2DF /* JetlinkActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JetlinkActivity.swift; sourceTree = "<group>"; };
+		145EEFFCD61962665D69C402 /* TouchObserver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TouchObserver.swift; sourceTree = "<group>"; };
 		2195EBEDFD0F7923BA8F565A /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		24EE85EAF32CF87051CCEBA7 /* PowerMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PowerMonitor.swift; sourceTree = "<group>"; };
+		2D9AA16D4EE862FB9C377DFF /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
 		2DF5CD5EDD3C0D6A4DBAF03F /* StatusScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusScreen.swift; sourceTree = "<group>"; };
 		307335BF2002E595A3A053AD /* USBSpeedGuide.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = USBSpeedGuide.swift; sourceTree = "<group>"; };
+		37D365A161D1B34C34EE9C51 /* TripStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TripStore.swift; sourceTree = "<group>"; };
+		3C6CAA63A95CA092C579C6F7 /* CarPlayTile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarPlayTile.swift; sourceTree = "<group>"; };
 		43DBEE74070286C6D86FE93C /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		4460F447D4E35D304487C46F /* HeroCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HeroCard.swift; sourceTree = "<group>"; };
 		459618D24B415A21929758C5 /* BenchmarkScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BenchmarkScreen.swift; sourceTree = "<group>"; };
 		4B61B41EBDB9F3F6A507D23F /* NetworkInterfaces.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkInterfaces.swift; sourceTree = "<group>"; };
+		507E43390AC3EBFEA175FAC2 /* HandbackCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HandbackCard.swift; sourceTree = "<group>"; };
+		5AD4CA6B4C464F792A156CE4 /* LiveActivityController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityController.swift; sourceTree = "<group>"; };
 		6054CA347A624AC4AB57AB2D /* StatusContent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusContent.swift; sourceTree = "<group>"; };
 		6B71A2709AC0F259D4486CB6 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		6C1131CE8DC3FED034818CEF /* PowerCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PowerCard.swift; sourceTree = "<group>"; };
+		6C35C8D7018D5E821865A883 /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = System/Library/Frameworks/WidgetKit.framework; sourceTree = SDKROOT; };
+		6EE9E1E4218FD579D19000B6 /* ProcessorComparison.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProcessorComparison.swift; sourceTree = "<group>"; };
 		7BBD8FD990F83901290E13A3 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
+		7EDBD3DF4966CE76EAA813F2 /* DriveState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveState.swift; sourceTree = "<group>"; };
 		86FE22C9FCEB4AE5394474E7 /* LogsScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogsScreen.swift; sourceTree = "<group>"; };
+		8BF9B165D9AB866D3CEC67ED /* BackgroundRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundRunner.swift; sourceTree = "<group>"; };
+		8D328D9B3DAF4010C8F414E0 /* DriveCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveCards.swift; sourceTree = "<group>"; };
+		935BAC98396D7A9A3094D151 /* BackgroundNotice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundNotice.swift; sourceTree = "<group>"; };
+		94C57DDEE170AD29531876F4 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		94C628083951BDC5CA24C6C7 /* CarPlaySceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarPlaySceneDelegate.swift; sourceTree = "<group>"; };
+		95DFA8E64616595C513D32B9 /* WheelBadge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WheelBadge.swift; sourceTree = "<group>"; };
 		97D183B499FE3A9E2A1F1C6C /* DeviceHealth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceHealth.swift; sourceTree = "<group>"; };
+		A72590A0B8935738E3ADD812 /* JetlinkLiveActivity.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = JetlinkLiveActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		A8965401CE0D537AAE299392 /* PhoneServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneServer.swift; sourceTree = "<group>"; };
+		ABF8562F20460CAEC475E80D /* TripReportScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TripReportScreen.swift; sourceTree = "<group>"; };
+		AEE789B5A22DF88F7F6055DD /* DriveScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveScreen.swift; sourceTree = "<group>"; };
 		B61BCBBE9254A57B8F820C68 /* PhoneSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneSettings.swift; sourceTree = "<group>"; };
 		C8ECBD9F702381594E2513CB /* Jetlink.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Jetlink.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		CA25A3A098F7C2EDFC752AA6 /* SettingsScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsScreen.swift; sourceTree = "<group>"; };
 		D19ACCFB7A9291A8C22640D5 /* StatusState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusState.swift; sourceTree = "<group>"; };
 		D35A2D25446BA8901A1ACC8B /* ModelsScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelsScreen.swift; sourceTree = "<group>"; };
+		DB4B3851C82B8F85C46181E8 /* AppTelemetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppTelemetry.swift; sourceTree = "<group>"; };
 		E3843B2EC9EF59B50A3E51E3 /* ConnectHelpScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectHelpScreen.swift; sourceTree = "<group>"; };
+		E852C49ACFEC83A40DCBC457 /* CarPlayDashboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarPlayDashboard.swift; sourceTree = "<group>"; };
 		F37E4DCE1D8F75581B01BA63 /* DeviceMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceMonitor.swift; sourceTree = "<group>"; };
 		F3F05DFEF6D33AC14D49161F /* JetlinkKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = JetlinkKit; path = ../JetlinkKit; sourceTree = SOURCE_ROOT; };
 		F7585EEA0A0D690E6B7CAD4F /* Cards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Cards.swift; sourceTree = "<group>"; };
+		FE490FB8BA2512A050795E4F /* SpeedLimitSign.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeedLimitSign.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		226F2548C8DABBEB2AC2156F /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				4D57B76488718AEB4E89AC8A /* WidgetKit.framework in Frameworks */,
+				40317D065FC35537B2A76431 /* SwiftUI.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		48A3BF05403C2A35AA67A8A3 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -83,10 +169,14 @@
 		1FB9B01B434543FFF6A4FE15 /* Status */ = {
 			isa = PBXGroup;
 			children = (
+				7EDBD3DF4966CE76EAA813F2 /* DriveState.swift */,
+				507E43390AC3EBFEA175FAC2 /* HandbackCard.swift */,
 				4460F447D4E35D304487C46F /* HeroCard.swift */,
+				6C1131CE8DC3FED034818CEF /* PowerCard.swift */,
 				6054CA347A624AC4AB57AB2D /* StatusContent.swift */,
 				2DF5CD5EDD3C0D6A4DBAF03F /* StatusScreen.swift */,
 				D19ACCFB7A9291A8C22640D5 /* StatusState.swift */,
+				95DFA8E64616595C513D32B9 /* WheelBadge.swift */,
 			);
 			path = Status;
 			sourceTree = "<group>";
@@ -100,13 +190,34 @@
 			path = Settings;
 			sourceTree = "<group>";
 		};
+		4770D4DF9A3A36F3CBC006E2 /* LiveActivity */ = {
+			isa = PBXGroup;
+			children = (
+				94C57DDEE170AD29531876F4 /* Info.plist */,
+				097D928EF5A601FB617FA933 /* JetlinkLiveActivity.swift */,
+			);
+			path = LiveActivity;
+			sourceTree = "<group>";
+		};
+		4E41E4DC91DC4ECCE51D6FE9 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				2D9AA16D4EE862FB9C377DFF /* SwiftUI.framework */,
+				6C35C8D7018D5E821865A883 /* WidgetKit.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
 		53612B9A74E54171CC9B3001 = {
 			isa = PBXGroup;
 			children = (
 				FD09DA6C3EC5F2D7480C04F5 /* Config */,
 				C7CA7BCC1C2645081B411100 /* Jetlink */,
+				4770D4DF9A3A36F3CBC006E2 /* LiveActivity */,
 				DA50B24FA2F767EDAED36955 /* Packages */,
 				57A21EDE24D2E95CCB7BF737 /* Resources */,
+				DC7A1BD39E94687D3ACB4210 /* Shared */,
+				4E41E4DC91DC4ECCE51D6FE9 /* Frameworks */,
 				CF0B24949FEEE32049C8E3F6 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -132,6 +243,7 @@
 			isa = PBXGroup;
 			children = (
 				A8965401CE0D537AAE299392 /* PhoneServer.swift */,
+				6EE9E1E4218FD579D19000B6 /* ProcessorComparison.swift */,
 			);
 			path = Server;
 			sourceTree = "<group>";
@@ -140,8 +252,14 @@
 			isa = PBXGroup;
 			children = (
 				43DBEE74070286C6D86FE93C /* AppModel.swift */,
+				DB4B3851C82B8F85C46181E8 /* AppTelemetry.swift */,
+				935BAC98396D7A9A3094D151 /* BackgroundNotice.swift */,
+				8BF9B165D9AB866D3CEC67ED /* BackgroundRunner.swift */,
 				06BC10AE5D7D06DBE4A59332 /* JetlinkPhoneApp.swift */,
+				5AD4CA6B4C464F792A156CE4 /* LiveActivityController.swift */,
 				B61BCBBE9254A57B8F820C68 /* PhoneSettings.swift */,
+				24EE85EAF32CF87051CCEBA7 /* PowerMonitor.swift */,
+				145EEFFCD61962665D69C402 /* TouchObserver.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -152,10 +270,12 @@
 				7BBD8FD990F83901290E13A3 /* RootView.swift */,
 				9FDD04C9BDECA590A9FBE814 /* Benchmark */,
 				C794CBAC723A211E853C3A05 /* Components */,
+				C060500F8B53547555067A8A /* Drive */,
 				FF62D7785BD039974F290EEA /* Logs */,
 				5C16C704A11658C20EC2EA92 /* Models */,
 				318EB7FF480D358BE2CCCDBB /* Settings */,
 				1FB9B01B434543FFF6A4FE15 /* Status */,
+				C23FE5AF0D682820BD9D8872 /* Trips */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -166,6 +286,34 @@
 				459618D24B415A21929758C5 /* BenchmarkScreen.swift */,
 			);
 			path = Benchmark;
+			sourceTree = "<group>";
+		};
+		C060500F8B53547555067A8A /* Drive */ = {
+			isa = PBXGroup;
+			children = (
+				8D328D9B3DAF4010C8F414E0 /* DriveCards.swift */,
+				AEE789B5A22DF88F7F6055DD /* DriveScreen.swift */,
+			);
+			path = Drive;
+			sourceTree = "<group>";
+		};
+		C15C36507CD390ADD35090F0 /* CarPlay */ = {
+			isa = PBXGroup;
+			children = (
+				E852C49ACFEC83A40DCBC457 /* CarPlayDashboard.swift */,
+				94C628083951BDC5CA24C6C7 /* CarPlaySceneDelegate.swift */,
+				3C6CAA63A95CA092C579C6F7 /* CarPlayTile.swift */,
+			);
+			path = CarPlay;
+			sourceTree = "<group>";
+		};
+		C23FE5AF0D682820BD9D8872 /* Trips */ = {
+			isa = PBXGroup;
+			children = (
+				ABF8562F20460CAEC475E80D /* TripReportScreen.swift */,
+				0705E2D7D3A626BC3B035847 /* TripsScreen.swift */,
+			);
+			path = Trips;
 			sourceTree = "<group>";
 		};
 		C794CBAC723A211E853C3A05 /* Components */ = {
@@ -181,8 +329,10 @@
 			isa = PBXGroup;
 			children = (
 				7393D26A9B37A0C76E7CDB79 /* App */,
+				C15C36507CD390ADD35090F0 /* CarPlay */,
 				E962B40168AA522B65408296 /* Device */,
 				64A5232FA9A305BC09B88309 /* Server */,
+				EE247A1741004EB1A6040F2C /* Trips */,
 				7FDBA8385B1CDAAE7E427846 /* Views */,
 			);
 			path = Jetlink;
@@ -192,6 +342,7 @@
 			isa = PBXGroup;
 			children = (
 				C8ECBD9F702381594E2513CB /* Jetlink.app */,
+				A72590A0B8935738E3ADD812 /* JetlinkLiveActivity.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -204,6 +355,15 @@
 			name = Packages;
 			sourceTree = "<group>";
 		};
+		DC7A1BD39E94687D3ACB4210 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				0A28CC0ED47A1CD8B723D2DF /* JetlinkActivity.swift */,
+				FE490FB8BA2512A050795E4F /* SpeedLimitSign.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
 		E962B40168AA522B65408296 /* Device */ = {
 			isa = PBXGroup;
 			children = (
@@ -213,6 +373,14 @@
 				4B61B41EBDB9F3F6A507D23F /* NetworkInterfaces.swift */,
 			);
 			path = Device;
+			sourceTree = "<group>";
+		};
+		EE247A1741004EB1A6040F2C /* Trips */ = {
+			isa = PBXGroup;
+			children = (
+				37D365A161D1B34C34EE9C51 /* TripStore.swift */,
+			);
+			path = Trips;
 			sourceTree = "<group>";
 		};
 		FD09DA6C3EC5F2D7480C04F5 /* Config */ = {
@@ -241,10 +409,12 @@
 				F1C9204DB6F0105D87743B33 /* Sources */,
 				69DAF83B561FA56875C5504F /* Resources */,
 				48A3BF05403C2A35AA67A8A3 /* Frameworks */,
+				7B5982EE60EDBD348D4AA4CC /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				C05255BD6377180FF4384F9B /* PBXTargetDependency */,
 			);
 			name = Jetlink;
 			packageProductDependencies = (
@@ -258,6 +428,24 @@
 			productReference = C8ECBD9F702381594E2513CB /* Jetlink.app */;
 			productType = "com.apple.product-type.application";
 		};
+		5E14AFAA133BAD449E7B52D7 /* JetlinkLiveActivity */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C6CF38E5B0FD0F665D7BF3E5 /* Build configuration list for PBXNativeTarget "JetlinkLiveActivity" */;
+			buildPhases = (
+				25500F9B477A0D6F00BF5C04 /* Sources */,
+				226F2548C8DABBEB2AC2156F /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = JetlinkLiveActivity;
+			packageProductDependencies = (
+			);
+			productName = JetlinkLiveActivity;
+			productReference = A72590A0B8935738E3ADD812 /* JetlinkLiveActivity.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -268,6 +456,10 @@
 				LastUpgradeCheck = 2660;
 				TargetAttributes = {
 					457ADB6E292BE4157714448D = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+					5E14AFAA133BAD449E7B52D7 = {
 						DevelopmentTeam = "";
 						ProvisioningStyle = Automatic;
 					};
@@ -291,6 +483,7 @@
 			projectRoot = "";
 			targets = (
 				457ADB6E292BE4157714448D /* Jetlink */,
+				5E14AFAA133BAD449E7B52D7 /* JetlinkLiveActivity */,
 			);
 		};
 /* End PBXProject section */
@@ -308,34 +501,73 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		25500F9B477A0D6F00BF5C04 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				DD1F88820700F9DC3B0ED5A0 /* JetlinkActivity.swift in Sources */,
+				EF0F7DA694A7313A7B096754 /* JetlinkLiveActivity.swift in Sources */,
+				CC37E23F754B73B41333AD00 /* SpeedLimitSign.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		F1C9204DB6F0105D87743B33 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
 				5B0ED2BA13F028709B8112E7 /* AppModel.swift in Sources */,
+				232BD8658074A31B15FD0011 /* AppTelemetry.swift in Sources */,
+				C12A2474083B59BA6C15106A /* BackgroundNotice.swift in Sources */,
+				A21C86524C60FBFFDF35161B /* BackgroundRunner.swift in Sources */,
 				89984B76F7548E2CC6D912A3 /* BenchmarkScreen.swift in Sources */,
+				B47F5FAF508C75615867C51D /* CarPlayDashboard.swift in Sources */,
+				8183D5DC25C2E025DE901889 /* CarPlaySceneDelegate.swift in Sources */,
+				F79F80FE5FB920BA3AB0CD11 /* CarPlayTile.swift in Sources */,
 				F3C19F42C9DC07E3F2F9A31F /* Cards.swift in Sources */,
 				5B9AEE63E5A1029EBFC6A959 /* ConnectHelpScreen.swift in Sources */,
 				19B4F58262E92BFF0D8E1DAC /* DeviceHealth.swift in Sources */,
 				704C60823F8F013189311EEF /* DeviceMonitor.swift in Sources */,
+				9D6D09F4BD0CAD1B1377BD9E /* DriveCards.swift in Sources */,
+				809E48DFE052AC02C7CB4C2B /* DriveScreen.swift in Sources */,
+				A3630F6340DD70908DBA2635 /* DriveState.swift in Sources */,
+				A2C45826356066ABF4E227E2 /* HandbackCard.swift in Sources */,
 				E5DB00B5FA009F7E3B0BAB9D /* HeroCard.swift in Sources */,
+				22558B654E04BEE0764BB918 /* JetlinkActivity.swift in Sources */,
 				867D4BEC3B41AABE9BE09147 /* JetlinkPhoneApp.swift in Sources */,
+				EDE05799A0997B1DFCCA86D8 /* LiveActivityController.swift in Sources */,
 				A5E4E102CDE0D258167999C2 /* LocalNetworkAccess.swift in Sources */,
 				0272E33923343CB072D9273B /* LogsScreen.swift in Sources */,
 				AB2684B23066DDD9F23FD099 /* ModelsScreen.swift in Sources */,
 				4F73EECC86A909ED778A1FE6 /* NetworkInterfaces.swift in Sources */,
 				ADFB4A5A28CCC9EF06EB05C0 /* PhoneServer.swift in Sources */,
 				E1F9CD7E83F269C2600CF610 /* PhoneSettings.swift in Sources */,
+				624A6B2B8E52027955FAB267 /* PowerCard.swift in Sources */,
+				31A9C15A7B1593D54531BD5F /* PowerMonitor.swift in Sources */,
+				AFB4B73EAECBC56D4224DC6D /* ProcessorComparison.swift in Sources */,
 				3621BC8C8E848D685FB21407 /* RootView.swift in Sources */,
 				343E2DEDC2FA6A0FA1C3CD9F /* SettingsScreen.swift in Sources */,
+				9BB01CA84BF7588CF1AA8701 /* SpeedLimitSign.swift in Sources */,
 				E7EB4D4A712E9336D41D327B /* StatusContent.swift in Sources */,
 				1D0A668C1539B8689D46AE98 /* StatusScreen.swift in Sources */,
 				5AA1F48F85AC0413344622A8 /* StatusState.swift in Sources */,
+				199830FB0033028ECB0079AC /* TouchObserver.swift in Sources */,
+				E8F8608FEBE376FA007DC203 /* TripReportScreen.swift in Sources */,
+				C8F4FD23B0F61509CA7CD147 /* TripStore.swift in Sources */,
+				BDE5F59213C8CD9B6ACE735F /* TripsScreen.swift in Sources */,
 				21FA66960B064655822E91A9 /* USBSpeedGuide.swift in Sources */,
+				BF3CC8228329DC664BB89E12 /* WheelBadge.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		C05255BD6377180FF4384F9B /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 5E14AFAA133BAD449E7B52D7 /* JetlinkLiveActivity */;
+			targetProxy = 82EDC772449C90703578DE72 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		0B0C6BC3644B29B3045F8319 /* Debug */ = {
@@ -356,6 +588,24 @@
 			};
 			name = Debug;
 		};
+		4540B4DE8A4714B9A2091D9F /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 0362ED2711F16456CEB6535A /* Signing.xcconfig */;
+			buildSettings = {
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				INFOPLIST_FILE = LiveActivity/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(inherited).LiveActivity";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 		6FC77E09BEEA08923A45ED81 /* Release */ = {
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 0362ED2711F16456CEB6535A /* Signing.xcconfig */;
@@ -373,6 +623,24 @@
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
+		};
+		E2323A65BC665AC4963D560C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 0362ED2711F16456CEB6535A /* Signing.xcconfig */;
+			buildSettings = {
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				INFOPLIST_FILE = LiveActivity/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(inherited).LiveActivity";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
 		};
 		EB03C47241D009BF7A61D035 /* Release */ = {
 			isa = XCBuildConfiguration;
@@ -515,6 +783,15 @@
 			buildConfigurations = (
 				EE73595EC75C27233DC43AAB /* Debug */,
 				EB03C47241D009BF7A61D035 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		C6CF38E5B0FD0F665D7BF3E5 /* Build configuration list for PBXNativeTarget "JetlinkLiveActivity" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E2323A65BC665AC4963D560C /* Debug */,
+				4540B4DE8A4714B9A2091D9F /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

@@ -13,6 +13,15 @@ import Testing
 /// compute for the same frames (bit for bit on Apple; see `CommaClient.replay`).
 @Suite("Server", .serialized)
 struct ServerTests {
+  @Test("Plain frame parts on the stream, as over Ethernet with no compression, serve the same outputs", arguments: ["tiny_queued", "tiny_stateful"])
+  func servesPlainPartsOnTheStream(_ name: String) throws {
+    let golden = try Golden(name)
+    try serve { _, client in
+      let frames = try client.replay(golden, inParts: true).frames
+      #expect(frames == 8)
+    }
+  }
+
   @Test("A comma is served the outputs the Python server computes", arguments: ["tiny_queued", "tiny_stateful"])
   func servesGoldenFrames(_ name: String) throws {
     let golden = try Golden(name)
@@ -101,6 +110,51 @@ struct ServerTests {
       let reply = try client.recv()
       #expect(reply.type == Wire.Msg.pong.rawValue)
       #expect(reply.seq == next)
+    }
+  }
+
+  @Test("HOLD_STATUS is kept for the dashboard and gets no reply")
+  func holdStatus() throws {
+    try serve { server, client in
+      _ = try client.hello()
+      #expect(server.holdStatus() == nil)
+      try client.sendJSON(.holdStatus, [
+        "hold_ms": 46.0, "pipelined": false, "frames": 200, "p50_ms": 24.0, "p99_ms": 33.5, "max_ms": 41.0,
+        "margin_ms": 12.5, "held_window": 3, "held_allowed": 20, "window_s": 10, "in_a_row": 0,
+        "in_a_row_max": 1, "in_a_row_limit": 5, "fast": true, "frame": 1234,
+      ])
+      let next = try client.send(.ping)
+      let reply = try client.recv()
+      #expect(reply.type == Wire.Msg.pong.rawValue && reply.seq == next)
+      let status = try #require(server.holdStatus())
+      #expect(status.marginMs == 12.5 && status.p99Ms == 33.5 && status.holdMs == 46)
+      #expect(status.fallbackText == "Held 3/20 in 10 s · run 1/5")
+      #expect(!status.fallbackNear)
+      #expect(server.holdStatus(maxAge: -1) == nil)
+    }
+  }
+
+  @Test("A speed tap goes to the comma as one COMMAND with its id")
+  func command() throws {
+    try serve { server, client in
+      _ = try client.hello()
+      #expect(server.send(CarCommand(id: 42, kph: 130)))
+      let sent = try client.recv()
+      #expect(sent.type == Wire.Msg.command.rawValue && sent.seq == 42)
+      #expect(sent.json["cmd"] as? String == "set_speed" && sent.json["kph"] as? Int == 130 && sent.json["id"] as? Int == 42)
+    }
+  }
+
+  @Test("A LAN retry goes to the comma as one COMMAND with its own id range")
+  func lanRetryCommand() throws {
+    try serve { server, client in
+      _ = try client.hello()
+      let id = LanRetryCommand.idBase + 3
+      #expect(server.send(LanRetryCommand(id: id)))
+      let sent = try client.recv()
+      #expect(sent.type == Wire.Msg.command.rawValue && sent.seq == id)
+      #expect(sent.json["cmd"] as? String == "lan_retry" && sent.json["id"] as? Int == Int(id))
+      #expect(sent.json["kph"] as? Int == nil)
     }
   }
 
@@ -224,14 +278,24 @@ struct ServerTests {
     try serve(backend: FlakyBackend(coolsWhenIdle: true)) { server, client in
       _ = try client.ensureEngine(model: golden.model, sha256: golden.sha256)
       let host = server.host
+      let engine = try #require(host.lock.withLock { host.loaded?.engine as? FailingEngine })
       let seen = ProcessInfo.processInfo.systemUptime
-      #expect(!host.warmIfIdle(now: seen + 1), "a comma seen a second ago may be about to send a frame")
+      #expect(!host.warmIfIdle(now: seen + EngineHost.warmIdleAfter / 2), "a comma seen just now may be about to send a frame")
       #expect(host.warmIfIdle(now: seen + EngineHost.warmIdleAfter + 1))
-      #expect(!host.warmIfIdle(now: seen + EngineHost.warmFor + 5), "long after the comma was last seen")
+      #expect(host.lock.withLock { engine.idleRuns } == 1, "the model alone, keeping no clocks up as a frame does")
+      #expect(host.warmIfIdle(now: seen + EngineHost.warmFor + 5), "a comma still connected is backing off mid-drive")
       // the warm run left nothing in the history the comma's frames meet
       #expect(try client.replay(golden).frames == 8)
       #expect(host.warmIfIdle(now: ProcessInfo.processInfo.systemUptime + EngineHost.warmIdleAfter + 1))
       #expect(try client.replay(golden).frames == 8)
+      client.close()
+      let deadline = Date().addingTimeInterval(5)
+      while host.lock.withLock({ host.session != nil }) && Date() < deadline {
+        Thread.sleep(forTimeInterval: 0.01)
+      }
+      let left = ProcessInfo.processInfo.systemUptime
+      #expect(host.warmIfIdle(now: left + EngineHost.warmIdleAfter + 1))
+      #expect(!host.warmIfIdle(now: left + EngineHost.warmFor + 5), "long after a comma that left was last seen")
     }
   }
 
@@ -331,6 +395,57 @@ struct ServerLifecycleTests {
     _ = try client.hello()
     try client.send(.ping)
     #expect(try client.recv().type == Wire.Msg.pong.rawValue)
+  }
+
+  @Test("A selected address can appear and disappear without dropping an existing TCP session")
+  func selectedNetwork() throws {
+    let cache = try TemporaryDirectory()
+    let server = try Server(
+      configuration: .init(host: nil, port: 0, cacheRoot: cache.url, preload: false), backend: cpuBackend())
+    try server.start()
+    defer { server.shutdown() }
+    #expect(!server.isListening)
+    try server.reopenListener()
+    #expect(!server.isListening)
+    try server.setListenerHost("127.0.0.1")
+    let port = try #require(server.port)
+    let served = try TestClient(port: port)
+    defer { served.close() }
+    _ = try served.hello()
+    try server.setListenerHost("127.0.0.1")
+    #expect(server.port == port)
+    try server.setListenerHost(nil)
+    #expect(!server.isListening)
+    #expect(throws: (any Error).self) {
+      try TCPTransport.connect(host: "127.0.0.1", port: port, timeout: 0.5).close()
+    }
+    try served.send(.ping)
+    #expect(try served.recv().type == Wire.Msg.pong.rawValue)
+    try server.setListenerHost("0.0.0.0")
+    #expect(server.isListening)
+  }
+
+  @Test("Listening again while still listening keeps the session being served and accepts the next")
+  func reopenWhileListening() throws {
+    // The app reopens on every return from the background: iOS can leave the
+    // old socket defunct with nothing for poll to see, so isListening says yes
+    let cache = try TemporaryDirectory()
+    let server = try makeServer(cache)
+    try server.start()
+    defer { server.shutdown() }
+    let served = try TestClient(port: server.port!)
+    defer { served.close() }
+    _ = try served.hello()
+    #expect(server.isListening)
+    try server.reopenListener()
+    #expect(server.isListening)
+    try served.send(.ping)
+    #expect(try served.recv().type == Wire.Msg.pong.rawValue)
+    let next = try TestClient(port: server.port!)
+    defer { next.close() }
+    _ = try next.hello()
+    try next.send(.ping)
+    #expect(try next.recv().type == Wire.Msg.pong.rawValue)
   }
 
   @Test("A dialed connection is served like an accepted one, and dialed again after it ends")

@@ -69,6 +69,9 @@ class Keys:
   select: str | None = None
   # API 3's kept pointers, unread since the model index: until the next minor release
   pointers: str | None = None
+  # BOOL: over an Ethernet cable, publish the previous frame's answer as over
+  # Wi-Fi (settings.pipelined). Without the key a cable is not pipelined
+  pipeline_lan: str | None = None
 
 
 @dataclass(frozen=True)

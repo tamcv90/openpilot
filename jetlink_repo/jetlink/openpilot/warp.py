@@ -341,12 +341,18 @@ class GatherMap:
   def take(self, frame, big_frame, out) -> None:
     """The warped frame into `out` (2 x half the output, uint8), from the
     two camera buffers as arrays."""
-    import numpy as np
     for cam, source in enumerate((frame, big_frame)):
-      np.take(source, self._index[cam], out=out[cam], mode='wrap')
-      if self._filled[cam] is not None:
-        where, values = self._filled[cam]
-        out[cam][where] = values
+      self.take_one(cam, source, out[cam])
+
+  def take_one(self, cam: int, source, out) -> None:
+    """One camera's half of the warped frame (0 main, 1 extra) into `out`,
+    from that camera's buffer: what AheadWarp makes as soon as that camera's
+    rows are in, before the other camera's are."""
+    import numpy as np
+    np.take(source, self._index[cam], out=out, mode='wrap')
+    if self._filled[cam] is not None:
+      where, values = self._filled[cam]
+      out[where] = values
 
 
 def make_coherent(out) -> None:

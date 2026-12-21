@@ -17,8 +17,11 @@ instead (use_datagrams, protocol.DATAGRAM_MAGIC); everything else stays here.
 """
 from __future__ import annotations
 
+import fcntl
 import logging
 import socket
+import termios
+import struct
 from collections.abc import Iterator
 
 from jetlink import protocol as P
@@ -43,6 +46,9 @@ class TcpTransport(StreamTransport):
     _tune(sock)
     # (socket connected to the server's frame port, its token); see use_datagrams
     self._udp: tuple[socket.socket, int] | None = None
+    # each datagram's most bytes: protocol.DATAGRAM_PAYLOAD on the cable,
+    # DATAGRAM_PAYLOAD_WIFI off it (use_datagrams(wifi=True))
+    self._payload: int | None = None
     self._drops_at = _softnet_dropped()
 
   def on_the_cable(self) -> bool:
@@ -64,16 +70,57 @@ class TcpTransport(StreamTransport):
     now = _softnet_dropped()
     return -1 if now < 0 or self._drops_at < 0 else now - self._drops_at
 
+  def radio_stats(self) -> dict:
+    """This socket's TCP since the last call (retransmitted segments, RTO
+    expiries, the send window now) and the Wi-Fi signal: what a link's stalls
+    line up with, for the rtt log line. {} where they cannot be read."""
+    out = {}
+    try:
+      info = tcp_info(self.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, TCP_INFO_LEN))
+    except (OSError, AttributeError, ValueError):
+      info = None
+    if info is not None:
+      prev, self._tcp_prev = getattr(self, '_tcp_prev', None), info
+      if prev is not None:
+        out['retrans'] = info['total_retrans'] - prev['total_retrans']
+      out['cwnd'] = info['snd_cwnd']
+      out['tcp_rtt_ms'] = round(info['rtt_us'] / 1e3, 1)
+    level = wifi_level()
+    if level is not None:
+      out['wifi_dbm'] = level
+    return out
+
+  def link_sample(self) -> tuple[int, int, int, int, int, int, int, int] | None:
+    """This socket now, for a frame's black box (model_state.BlackBox):
+    bytes sent not yet acked (outq), bytes received not yet read (inq),
+    segments unacked and lost, retransmits all told, ms since the peer's
+    last ACK and its last data, and the kernel's smoothed rtt (us). Sent
+    bytes the phone has not acked say the frame is still on its way to it;
+    acked ones with no reply say the phone has it. None where unreadable."""
+    try:
+      raw = self.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, TCP_INFO_LEN)
+      outq = int.from_bytes(fcntl.ioctl(self.sock.fileno(), termios.TIOCOUTQ, b'\0' * 4), 'little')
+      inq = int.from_bytes(fcntl.ioctl(self.sock.fileno(), termios.FIONREAD, b'\0' * 4), 'little')
+    except (OSError, AttributeError, ValueError):
+      return None
+    v = _TCP_INFO.unpack_from(raw)[8:]
+    # u32s from tcpi_rto: unacked 5th, lost 7th, last_ack_recv 13th, last_data_recv 12th, rtt 16th, total_retrans 24th
+    return outq, inq, v[4], v[6], v[23], v[12], v[11], v[15]
+
   # -- frames as datagrams ---------------------------------------------------
 
-  def use_datagrams(self, port: int, token: int) -> bool:
+  def use_datagrams(self, port: int, token: int, wifi: bool = False) -> bool:
     """Send frames the caller can do without (send_datagrams) to the peer's
     UDP `port` from now on, behind the server's `token`: what its HELLO_RESP
-    offers over the cable. False, and nothing changes, anywhere else: off the
-    cable a lost datagram has more than a USB link between it and the phone.
-    Blocking: the 4 MB send buffer takes a frame whole."""
+    offers over the cable. False, and nothing changes, anywhere else, unless
+    `wifi`: a phone that offers them over Wi-Fi was told to (its "Send Frames
+    Ahead over Wi-Fi"), and there a lost datagram is a held frame, as late
+    replies are. Off the cable each datagram fits one Wi-Fi frame
+    (protocol.DATAGRAM_PAYLOAD_WIFI). Blocking: the 4 MB send buffer takes a
+    frame whole."""
     self.stop_datagrams()
-    if not self.on_the_cable():
+    cable = self.on_the_cable()
+    if not cable and not wifi:
       return False
     try:
       udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -83,6 +130,7 @@ class TcpTransport(StreamTransport):
       log.warning("jetlink: no frame datagrams to port %d (%s); frames stay on TCP", port, e)
       return False
     self._udp = (udp, token)
+    self._payload = None if cable else P.DATAGRAM_PAYLOAD_WIFI
     return True
 
   def stop_datagrams(self) -> None:
@@ -101,9 +149,8 @@ class TcpTransport(StreamTransport):
     cannot see a busy socket there, and a 4 MB send buffer took ten frames
     during a Wi-Fi stall of a few hundred ms, which the phone then ran in
     turn, every one late: twelve held frames in a row for one stall. 0 on
-    the cable and with datagrams, whose own rules hold."""
-    if self.datagrams:
-      return 0
+    the cable, whose own rules hold. Over Wi-Fi datagrams too: a stall
+    queues them in the kernel and the radio as it queued the stream."""
     if self._cable is None:   # asked every frame; a socket's ends do not move
       self._cable = self.on_the_cable()
     return 0 if self._cable else MAX_IN_FLIGHT
@@ -116,7 +163,7 @@ class TcpTransport(StreamTransport):
     short of a piece, which the phone's server drops when the next starts."""
     udp, token = self._udp
     try:
-      for piece in datagrams(self._frame(msg_type, seq, parts, flags), token, seq):
+      for piece in datagrams(self._frame(msg_type, seq, parts, flags), token, seq, self._payload):
         udp.sendmsg(piece, [], 0 if wait else socket.MSG_DONTWAIT)
     except BlockingIOError:
       return False
@@ -124,16 +171,29 @@ class TcpTransport(StreamTransport):
       raise LinkError(f"frame datagrams failed: {e}") from e
     return True
 
+  # Over Wi-Fi, frames ahead on the stream itself (2026-12-12): a phone's
+  # hotspot carried a camera half as 1400-byte datagrams in ~35 ms against
+  # ~20 for a whole frame on TCP, and lost some; on the stream an image ahead
+  # and its request arrive in order and none is lost. Set by the client
+  ahead_on_stream = False
+
   @property
   def frames_ahead(self) -> bool:
-    """Over the cable's datagrams and nowhere else on a socket: a datagram is
-    queued or refused, never waited for, and every frame the caller can do
-    without is on that one channel, so an image ahead, its request and the
-    frames around them reach the phone in the order they were sent."""
-    return self.datagrams
+    """Over the cable's datagrams, or the Wi-Fi stream where the client put
+    frames ahead (ahead_on_stream): every frame the caller can do without is
+    on that one channel, so an image ahead, its request and the frames around
+    them reach the phone in the order they were sent."""
+    return self.datagrams or self.ahead_on_stream
 
-  def send_ahead(self, msg_type: int, seq: int, parts=()) -> bool:
-    return self.datagrams and self.send_datagrams(msg_type, seq, parts, wait=False)
+  def send_ahead(self, msg_type: int, seq: int, parts=(), timeout: float | None = None) -> bool:
+    if self.datagrams:
+      return self.send_datagrams(msg_type, seq, parts, wait=False)
+    if self.ahead_on_stream:
+      # on the stream a message goes whole or the link fails: it waits for
+      # room, as a frame sent whole does
+      self.send(msg_type, seq, parts, timeout=timeout)
+      return True
+    return False
 
   @classmethod
   def connect(cls, host: str, port: int = DEFAULT_PORT, timeout: float = 5.0) -> TcpTransport:
@@ -205,6 +265,31 @@ class TcpTransport(StreamTransport):
         pass
 
 
+# struct tcp_info up to tcpi_total_retrans (Linux include/uapi/linux/tcp.h)
+TCP_INFO_LEN = 104
+_TCP_INFO = struct.Struct('<8B24I')
+
+
+def tcp_info(raw: bytes) -> dict:
+  """The fields radio_stats reads from a Linux TCP_INFO."""
+  v = _TCP_INFO.unpack_from(raw)[8:]
+  # u32s from tcpi_rto: rtt is the 16th, snd_cwnd the 19th, total_retrans the 24th
+  return {'rtt_us': v[15], 'snd_cwnd': v[18], 'total_retrans': v[23]}
+
+
+def wifi_level(path: str = '/proc/net/wireless', dev: str = 'wlan0') -> int | None:
+  """`dev`'s signal level in dBm, or None."""
+  try:
+    with open(path) as f:
+      for line in f:
+        name, _, rest = line.partition(':')
+        if name.strip() == dev:
+          return int(float(rest.split()[2]))
+  except (OSError, ValueError, IndexError):
+    pass
+  return None
+
+
 def _softnet_dropped(path: str = '/proc/net/softnet_stat') -> int:
   """The kernel's receive backlog drops, all CPUs: the second column, in hex."""
   try:
@@ -214,13 +299,13 @@ def _softnet_dropped(path: str = '/proc/net/softnet_stat') -> int:
     return -1
 
 
-def datagrams(bufs: list[memoryview], token: int, seq: int) -> Iterator[list]:
+def datagrams(bufs: list[memoryview], token: int, seq: int, payload: int | None = None) -> Iterator[list]:
   """A message's stream bytes `bufs` as protocol.datagram_pieces, each its
   header and views into `bufs`. The header's buffer is reused: send or copy
   each datagram before taking the next."""
   total = sum(b.nbytes for b in bufs)
   header = bytearray(P.DATAGRAM_HEADER_SIZE)
-  for offset, size in P.datagram_pieces(total):
+  for offset, size in P.datagram_pieces(total, payload):
     P.pack_datagram_header_into(header, token, seq, offset, total)
     yield [header, *take(advance(bufs, offset), size)]
 

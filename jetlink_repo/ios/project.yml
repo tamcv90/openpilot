@@ -33,17 +33,19 @@ targets:
       Release: Config/Signing.xcconfig
     sources:
       - path: Jetlink
+      - path: Shared
       - path: Resources/Assets.xcassets
       - path: Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
     dependencies:
       - package: JetlinkKit
         products: [JetlinkKit, JetlinkUI, JetlinkRegistry, JetlinkServer, JetlinkORT]
+      - target: JetlinkLiveActivity
     info:
       path: Resources/Info.plist
       properties:
         CFBundleName: Jetlink
-        CFBundleDisplayName: Jetlink
+        CFBundleDisplayName: Jetpilot
         CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
@@ -52,6 +54,12 @@ targets:
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
+          # Jetpilot on the car's screen (CarPlay Driving Task, granted by
+          # Apple 2026-12-14, in Resources/Jetlink.entitlements).
+          UISceneConfigurations:
+            CPTemplateApplicationSceneSessionRoleApplication:
+              - UISceneConfigurationName: CarPlay
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).CarPlaySceneDelegate
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationPortraitUpsideDown
@@ -68,7 +76,12 @@ targets:
         # A trackpad or mouse on an iPad drives the app as a pointer.
         UIApplicationSupportsIndirectInputEvents: true
         UIRequiredDeviceCapabilities: [arm64, metal]
-        NSLocalNetworkUsageDescription: Jetlink connects to your comma over the USB cable.
+        # Silence on a loop keeps Jetlink serving in the background (BackgroundRunner).
+        UIBackgroundModes: [audio]
+        NSSupportsLiveActivities: true
+        # More updates before iOS holds them back.
+        NSSupportsLiveActivitiesFrequentUpdates: true
+        NSLocalNetworkUsageDescription: Jetpilot connects to your comma over the USB cable.
         # The browse that asks for Local Network access at launch.
         NSBonjourServices: [_jetlink._tcp]
         # A model can be copied in from the Finder or the Files app, as well
@@ -83,9 +96,39 @@ targets:
         # CoreML compiles the 766 MB model inside the app. On a Mac that
         # peaked near 3 GB resident; this is headroom for it on an iPhone or iPad.
         com.apple.developer.kernel.increased-memory-limit: true
+        # the background notice mid-drive lights the locked screen and passes Focus
+        com.apple.developer.usernotifications.time-sensitive: true
+        # Jetpilot on the car's screen: Apple granted it 2026-12-14
+        com.apple.developer.carplay-driving-task: true
     settings:
       base:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_USER_SCRIPT_SANDBOXING: YES
+  JetlinkLiveActivity:
+    type: app-extension
+    platform: iOS
+    configFiles:
+      Debug: Config/Signing.xcconfig
+      Release: Config/Signing.xcconfig
+    sources:
+      - path: LiveActivity
+      - path: Shared
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+    info:
+      path: LiveActivity/Info.plist
+      properties:
+        CFBundleDisplayName: Jetpilot
+        CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(inherited).LiveActivity
+        SKIP_INSTALL: YES
         ENABLE_USER_SCRIPT_SANDBOXING: YES
 schemes:
   # Run builds Release: frame times from an unoptimized build mean little,

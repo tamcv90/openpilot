@@ -20,6 +20,7 @@ from __future__ import annotations
 import functools
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from jetlink.comma import gadget
@@ -52,6 +53,11 @@ DIAL_TIMEOUT = 1.0
 TUNE_PERIOD = 30.0
 TUNE_TIMEOUT = 5.0
 TUNE_RTO = '60ms'
+# A LAN retry runs ethtool as root and then watches the rate it negotiates.
+# Offroad only: the link drops while the port renegotiates, so the car must
+# not be driving and the big model must not be steering.
+LAN_RETRY_TIMEOUT = 15.0
+LAN_RETRY_WAIT = 8.0
 # how long the load may wait for the early gadget bind; a provisioning run may
 # still be letting go of the endpoints
 PRESENT_TIMEOUT = 5.0
@@ -100,6 +106,36 @@ def connect(log, loan, deadline: float | None = None, name: str | None = None, w
   return JetlinkClient.open_borrowed_ffs(loan.mount, loan.udc, bounce=loan.bounce, deadline=deadline, name=name)
 
 
+def medium(iface: str) -> str:
+  """How a dial went, for the log: 'LAN (eth0)', 'Wi-Fi (wlan0)', or plain
+  Wi-Fi when the interface is not known."""
+  if not iface:
+    return 'Wi-Fi'
+  return f"{'Wi-Fi' if iface.startswith('wlan') else 'LAN'} ({iface})"
+
+
+def lan_snapshot(net: Path) -> dict:
+  """The comma's negotiated rates now, not a throughput test.
+  Linux exposes the USB interface as device and the USB adapter one level up.
+  Never walk further up to a hub whose speed may differ from the adapter's.
+  """
+  def read(path: Path) -> str:
+    try:
+      return path.read_text().strip()
+    except (OSError, ValueError):
+      return ''
+
+  info: dict = {'iface': net.name}
+  for key, path in (('mbps', net / 'speed'), ('usb_mbps', net / 'device' / '..' / 'speed')):
+    speed = read(path)
+    if speed.isascii() and speed.isdigit() and len(speed) <= 6 and int(speed) > 0:
+      info[key] = int(speed)
+  duplex = read(net / 'duplex').lower()
+  if duplex in ('full', 'half'):
+    info['duplex'] = duplex
+  return info
+
+
 class Link:
   """modeld's end of the gadget: the lease, and the client that rides on it.
 
@@ -113,14 +149,22 @@ class Link:
   no gadget and no lease: each open dials the phone.
   """
 
-  def __init__(self, log, name: str = 'modeld', dial: tuple[str, int] | None = None):
+  def __init__(self, log, name: str = 'modeld', dial: tuple[str, int] | None = None,
+               parked: Callable[[], bool] | None = None):
     self.log = log
     self.name = name
     self.dial = dial
+    # whether the car is stopped and openpilot is not engaged, as the fork
+    # reads it: the only time a retry may drop the link
+    self._parked = parked
     self.client = None
     self.loan = None
     self._lock = threading.Lock()
     self._abandoned = False
+    self._retrying_lan = False
+    # the interface the last dial went over ('' where not known): a cable
+    # (wired) is fast enough that a frame waits for its own answer
+    self.iface = ''
     # the last host whose route was tuned, and when (_tune)
     self._tuned: str | None = None
     self._tuned_at = 0.0
@@ -132,18 +176,86 @@ class Link:
     if self.client is not None and self.client.dead:
       self.close()
     if self.client is None and self.dial is not None:
-      from jetlink.client import FRAME_TIMEOUT, JetlinkClient
-      from jetlink.openpilot.settings import wifi_dial
-      host, port = wifi_dial(self.dial)
-      self._tune(host)
-      self.client = JetlinkClient.open_tcp(host, port, connect_timeout=DIAL_TIMEOUT, deadline=FRAME_TIMEOUT,
-                                           name=self.name)
-      self.log.warning("jetlink: dialed the phone at %s:%d over Wi-Fi", host, port)
+      self.client = self._dial()
     elif self.client is None:
       from jetlink.comma import lending
       self.client = connect(self.log, name=self.name, loan=self._borrow(deadline),
                             wait=_left(deadline, lending.BORROW_TIMEOUT))
     return self.client
+
+  def _dial(self):
+    """A client on the first of the dial file's servers that answers
+    (settings.wifi_dials): an Ethernet cable to the phone while one is in, its
+    hotspot otherwise, with nothing changed between. Raises the last failure
+    when none answers."""
+    from jetlink.client import FRAME_TIMEOUT, JetlinkClient
+    from jetlink.openpilot.settings import NET_DIR, wifi_dials
+    failed: OSError | None = None
+    for host, port, iface in wifi_dials(self.dial):
+      self._tune(host)
+      try:
+        client = JetlinkClient.open_tcp(host, port, connect_timeout=DIAL_TIMEOUT, deadline=FRAME_TIMEOUT,
+                                        name=self.name)
+      except OSError as e:
+        self.log.info("jetlink: no answer from the phone at %s:%d (%s): %s", host, port, iface or '?', e)
+        failed = e
+        continue
+      self.log.warning("jetlink: dialed the phone at %s:%d over %s", host, port, medium(iface))
+      self.iface = iface
+      client.lan = self.wired   # before its hello: plain frames, ahead on the stream
+      if client.lan:
+        client.lan_info = lan_snapshot(NET_DIR / iface)
+        client.lan_refresh = functools.partial(lan_snapshot, NET_DIR / iface)
+      return client
+    assert failed is not None
+    raise failed
+
+  @property
+  def wired(self) -> bool:
+    """Did the last dial go over a cable (an Ethernet adapter, not wlan)?"""
+    return bool(self.iface) and not self.iface.startswith('wlan')
+
+  def retry_lan(self) -> str:
+    """Restart Ethernet autonegotiation on the phone's LAN adapter, stopped.
+
+    The phone's COMMAND `lan_retry` reaches this. Returns immediately:
+    'retrying', or a rejection. Only while the car is stopped and openpilot
+    is not engaged: ethtool's restart drops the link for a few seconds.
+    """
+    if self._parked is None or not self._parked():
+      return 'rejected:not_parked'
+    if not self.wired or not self.iface:
+      return 'rejected:not_lan'
+    with self._lock:
+      if self._retrying_lan:
+        return 'rejected:busy'
+      self._retrying_lan = True
+    threading.Thread(target=self._retry_lan, name='jetlink-lan-retry', daemon=True).start()
+    return 'retrying'
+
+  def _retry_lan(self) -> None:
+    iface = self.iface
+    try:
+      from jetlink.comma import root
+      from jetlink.openpilot.settings import NET_DIR
+      before = lan_snapshot(NET_DIR / iface).get('mbps')
+      self.log.warning("jetlink: retrying LAN on %s (was %s Mbps)", iface, before or 'unknown')
+      if not root.run('lan', 'retry', iface, timeout=LAN_RETRY_TIMEOUT):
+        self.log.warning("jetlink: could not restart the LAN link on %s", iface)
+        return
+      deadline = time.monotonic() + LAN_RETRY_WAIT
+      speed = None
+      while time.monotonic() < deadline:
+        speed = lan_snapshot(NET_DIR / iface).get('mbps')
+        if speed == 1000:
+          break
+        time.sleep(0.5)
+      self.log.warning("jetlink: LAN on %s is now %s Mbps", iface, speed or 'unknown')
+    except Exception as e:
+      self.log.warning("jetlink: LAN retry on %s failed: %s: %s", iface, type(e).__name__, e)
+    finally:
+      with self._lock:
+        self._retrying_lan = False
 
   def _tune(self, host: str) -> None:
     """The route to a phone over Wi-Fi with a short retransmit timeout

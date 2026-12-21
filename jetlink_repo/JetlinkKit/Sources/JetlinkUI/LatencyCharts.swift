@@ -23,16 +23,23 @@
     public var body: some View {
       VStack(alignment: .leading, spacing: compact ? 12 : 18) {
         HStack(alignment: .firstTextBaseline, spacing: 4) {
-          Text(stats.servedMs.mean.formatted(.number.precision(.fractionLength(1))))
+          Text(stats.frameLatencyMs.mean.formatted(.number.precision(.fractionLength(1))))
             .font(.system(size: compact ? 32 : 40, weight: .bold, design: .rounded))
-            .contentTransition(.numericText(value: stats.servedMs.mean))
+            .contentTransition(.numericText(value: stats.frameLatencyMs.mean))
           Text("ms avg")
             .font(.system(.title3, design: .rounded, weight: .semibold))
             .foregroundStyle(.secondary)
         }
         VStack(spacing: compact ? 8 : 14) {
-          ForEach(FrameStage.allCases) { stage in
-            row(stage, stage.value(stats.stagesMs))
+          if let frame = stats.frameStagesMs {
+            // the frame's way from its first byte: the model row is the served time
+            ForEach(FrameLatencyStage.allCases) { stage in
+              row(stage.title, stage.value(frame), stage.color)
+            }
+          } else {
+            ForEach(FrameStage.allCases) { stage in
+              row(stage.title, stage.value(stats.stagesMs), stage.color)
+            }
           }
         }
       }
@@ -40,10 +47,10 @@
       .accessibilityLabel(accessibilityText)
     }
 
-    private func row(_ stage: FrameStage, _ ms: Double) -> some View {
+    private func row(_ title: String, _ ms: Double, _ color: Color) -> some View {
       VStack(spacing: 6) {
         HStack(alignment: .firstTextBaseline) {
-          Text(stage.title)
+          Text(title)
             .font(.subheadline.weight(.semibold))
           Spacer()
           HStack(alignment: .firstTextBaseline, spacing: 2) {
@@ -56,13 +63,56 @@
           }
           .monospacedDigit()
         }
-        CapsuleBar(fraction: ms / FrameBudgetView.budgetMs, color: stage.color)
+        CapsuleBar(fraction: ms / FrameBudgetView.budgetMs, color: color)
       }
     }
 
     private var accessibilityText: String {
-      let parts = FrameStage.allCases.map { "\($0.title) \(FrameBudgetView.ms($0.value(stats.stagesMs)))" }
-      return "Average \(FrameBudgetView.ms(stats.servedMs.mean)): " + parts.joined(separator: ", ")
+      let parts =
+        stats.frameStagesMs.map { frame in FrameLatencyStage.allCases.map { "\($0.title) \(FrameBudgetView.ms($0.value(frame)))" } }
+        ?? FrameStage.allCases.map { "\($0.title) \(FrameBudgetView.ms($0.value(stats.stagesMs)))" }
+      return "Average frame latency \(FrameBudgetView.ms(stats.frameLatencyMs.mean)): " + parts.joined(separator: ", ")
+    }
+  }
+
+  /// A frame's way from its first byte to its reply (`StatsEvent.FrameStages`),
+  /// as the Latency card lists it.
+  public enum FrameLatencyStage: CaseIterable, Identifiable, Sendable {
+    case pieces, vision, request, lock, model, send
+
+    public var id: Self { self }
+
+    public var title: String {
+      switch self {
+      case .pieces: "Pieces"
+      case .vision: "Vision Ahead"
+      case .request: "Request Wait"
+      case .lock: "Lock Wait"
+      case .model: "Model"
+      case .send: "Send"
+      }
+    }
+
+    public func value(_ stages: StatsEvent.FrameStages) -> Double {
+      switch self {
+      case .pieces: stages.pieces
+      case .vision: stages.vision
+      case .request: stages.request
+      case .lock: stages.lock
+      case .model: stages.model
+      case .send: stages.send
+      }
+    }
+
+    public var color: Color {
+      switch self {
+      case .pieces: Color(light: 0xEB6834, dark: 0xD95926)
+      case .vision: Color(light: 0x8E5CD9, dark: 0x9D6FE6)
+      case .request: Color(light: 0xD6457A, dark: 0xE0578A)
+      case .lock: Color(light: 0x1BAF7A, dark: 0x199E70)
+      case .model: Color(light: 0x2A78D6, dark: 0x3987E5)
+      case .send: Color(light: 0xEDA100, dark: 0xC98500)
+      }
     }
   }
 
@@ -94,12 +144,14 @@
   /// left, under a thin line at the 50 ms budget.
   public struct LatencyHistoryChart: View {
     let history: [StatsSample]
+    let holdMs: Double
 
     /// Seconds per bar: 24 bars over two minutes, wide enough to read on a phone.
     static let bucketSeconds = 5.0
 
-    public init(history: [StatsSample]) {
+    public init(history: [StatsSample], holdMs: Double = FrameBudgetView.holdMs) {
       self.history = history
+      self.holdMs = holdMs
     }
 
     struct Bucket: Identifiable {
@@ -116,7 +168,7 @@
       for sample in history {
         let age = latest.timeIntervalSince(sample.at)
         let index = Int(age / LatencyHistoryChart.bucketSeconds)
-        worst[index] = max(worst[index] ?? 0, sample.stats.servedMs.p99)
+        worst[index] = max(worst[index] ?? 0, sample.stats.replyTimeMs.p99)
       }
       return worst.keys.sorted(by: >).map { index in
         Bucket(id: index, age: Double(index) * LatencyHistoryChart.bucketSeconds, p99: worst[index]!)
@@ -125,7 +177,7 @@
 
     public var body: some View {
       let buckets = self.buckets
-      let top = max(FrameBudgetView.budgetMs * 1.2, (buckets.map(\.p99).max() ?? 0) * 1.1)
+      let top = max(holdMs * 1.2, (buckets.map(\.p99).max() ?? 0) * 1.1)
       Chart {
         ForEach(buckets) { bucket in
           BarMark(
@@ -134,11 +186,11 @@
             yEnd: .value("P99", min(bucket.p99, top)),
             width: .fixed(7)
           )
-          .foregroundStyle(FrameBudgetView.Room(headroomMs: FrameBudgetView.budgetMs - bucket.p99).tone.color.gradient)
+          .foregroundStyle(FrameBudgetView.Room(headroomMs: holdMs - bucket.p99).tone.color.gradient)
           .clipShape(Capsule())
         }
-        // The budget, a shade stronger than the gridlines; the axis names it.
-        RuleMark(y: .value("Budget", FrameBudgetView.budgetMs))
+        // The hold mark, a shade stronger than the gridlines; the axis names it.
+        RuleMark(y: .value("Hold", holdMs))
           .foregroundStyle(Color.secondary.opacity(0.7))
           .lineStyle(StrokeStyle(lineWidth: 1))
       }
@@ -152,12 +204,12 @@
         }
       }
       .chartYAxis {
-        AxisMarks(position: .trailing, values: [0, 25, 50]) { value in
+        AxisMarks(position: .trailing, values: [0, holdMs / 2, holdMs]) { value in
           AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
             .foregroundStyle(Color.secondary.opacity(0.25))
           AxisValueLabel {
             if let ms = value.as(Double.self) {
-              Text(ms == FrameBudgetView.budgetMs ? "\(Int(ms)) ms" : "\(Int(ms))")
+              Text(ms == holdMs ? "\(Int(ms)) ms" : "\(Int(ms))")
             }
           }
         }
@@ -177,8 +229,8 @@
 
     private func accessibilityText(_ buckets: [Bucket]) -> String {
       let worst = buckets.map(\.p99).max() ?? 0
-      let over = buckets.filter { $0.p99 > FrameBudgetView.budgetMs }.count
-      return "Last two minutes: worst P99 \(FrameBudgetView.ms(worst)), \(over) of \(buckets.count) five-second spans over budget."
+      let over = buckets.filter { $0.p99 > holdMs }.count
+      return "Last two minutes: worst P99 \(FrameBudgetView.ms(worst)), \(over) of \(buckets.count) five-second spans over the \(Int(holdMs)) ms hold mark."
     }
   }
 #endif

@@ -143,11 +143,15 @@
 
     // MARK: Frame budget
 
-    @Test("The headline is the room left at p99, or how far over it is")
+    @Test("The headline is the room left at p99 under the comma's 46 ms hold, or how far over it is")
     func headroom() {
-      #expect(FrameBudgetView.headroomText(p99: 38.4) == "11.6 ms headroom")
-      #expect(FrameBudgetView.headroomText(p99: 50) == "0.0 ms headroom")
-      #expect(FrameBudgetView.headroomText(p99: 53.2) == "3.2 ms over")
+      #expect(FrameBudgetView.holdMs == 46)
+      #expect(FrameBudgetView.headroomText(p99: 34.4) == "11.6 ms headroom")
+      #expect(FrameBudgetView.headroomText(p99: 46) == "0.0 ms headroom")
+      #expect(FrameBudgetView.headroomText(p99: 49.2) == "3.2 ms over")
+      #expect(FrameBudgetView.holdMs(pipelined: false) == 46)
+      #expect(FrameBudgetView.holdMs(pipelined: true) == 80)
+      #expect(FrameBudgetView.headroomText(p99: 70, holdMs: 80).hasSuffix("ms headroom"))
       #expect(FrameBudgetView.Room(headroomMs: 11.6) == .plenty)
       #expect(FrameBudgetView.Room(headroomMs: 10) == .plenty)
       #expect(FrameBudgetView.Room(headroomMs: 9.9) == .tight)
@@ -191,7 +195,7 @@
       var downloading = PreviewData.loadedRow
       downloading.status = .downloading(frac: 0.4, rateBps: 1)
       #expect(!ModelStore.canUse(downloading))
-      // The catalog has not resolved its checksum yet, so there is nothing to ask for.
+      // A row with no checksum (a server from before the model index): nothing to ask for.
       #expect(PreviewData.notDownloadedRow.sha256 == nil)
       #expect(!ModelStore.canUse(PreviewData.notDownloadedRow))
     }
@@ -207,6 +211,9 @@
       #expect(
         ModelFormatting.diskSummary(models: 2_300_000_000, engines: 6_900_000_000, free: 13_600_000_000)
           == "Downloads 2.3 GB · Prepared engines 6.9 GB · 13.6 GB available")
+      #expect(
+        ModelFormatting.diskSummary(models: 2_300_000_000, engines: 6_900_000_000, neuralEngine: 1_500_000_000, free: 13_600_000_000)
+          == "Downloads 2.3 GB · Prepared engines 6.9 GB · Neural Engine copies 1.5 GB · 13.6 GB available")
       #expect(ModelFormatting.downloadCaption(frac: 0.421, rateBps: 0) == "Downloading 42%")
       #expect(ModelFormatting.downloadCaption(frac: 0.421, rateBps: 41_000_000).hasPrefix("Downloading 42%, 41"))
     }

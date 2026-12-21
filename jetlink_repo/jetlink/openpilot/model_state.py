@@ -34,6 +34,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from jetlink.openpilot import blackbox_file
 from jetlink.protocol import NotFinite
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
@@ -81,9 +82,87 @@ PIPELINE_SHIFT = 0.05
 # ms and a little jitter dropped a camera frame (an invalid cameraOdometry,
 # then commIssue and locationdTemporaryError while engaged, drive f8)
 PIPELINE_HOLD = 0.030
+# Per frame (pipeline mode 'auto', 2026-12-15): each frame waits for its own
+# answer up to ADAPTIVE_HOLD from its warp's start and publishes it, fresh;
+# past that it publishes the newest answer it has, one frame late as a rule,
+# read PIPELINE_SHIFT further along per frame of age, as a pipelined frame
+# reads it. A fast phone gets a fresh plan every frame, a slow one costs a
+# late plan on the frames it is slow for, never a dropped camera frame:
+# HOLD_FRAME left modeld 4 ms, and a slow phone over the cable dropped camera
+# frames into comma_busy hand-backs; pipelined made every frame a late one
+ADAPTIVE_HOLD = 0.040
 # the most frames a held plan is read further along (get_action_from_model,
 # pipelined): 0.6 s, the slow-speed hold limit; older than that it hands back
 MAX_PLAN_AGE = 12
+
+
+class AutoPipeline:
+  """Pipelined only while the phone is slow. A fresh frame (its own answer)
+  is 50 ms newer, so it is what a fast phone should give; a slow one should
+  rather publish a frame late than miss HOLD_FRAME, which held frames and
+  then a hand back to the small model (a hard brake, often) punish.
+
+  Every reply's round trip, with the frame's time before its send, is what
+  a fresh frame would have taken (`estimate`), pipelined or not. Fresh, it
+  goes pipelined at UP_HELD held frames in UP_WINDOW, or when UP_P90 of the
+  last UP_FRAMES estimates passes UP_LINE; pipelined, it goes back once
+  DOWN_FRAMES estimates in a row had their DOWN_P99 under DOWN_LINE, no frame
+  was held in DOWN_QUIET, and DWELL has passed since it last switched. A
+  switch moves the plan 50 ms, as one held frame does, and the plan is read
+  that much further along while pipelined (PIPELINE_SHIFT)."""
+  UP_HELD = 2
+  UP_WINDOW = 5.0
+  UP_FRAMES = 40
+  UP_P90 = 0.90
+  UP_LINE = 0.042
+  DOWN_FRAMES = 400
+  DOWN_P99 = 0.99
+  DOWN_LINE = 0.036
+  DOWN_QUIET = 20.0
+  DWELL = 30.0
+
+  def __init__(self, now: float):
+    self.switched = now
+    self.held: deque[float] = deque()
+    self.estimates: deque[float] = deque(maxlen=self.DOWN_FRAMES)
+    self.switches = 0
+
+  def note(self, estimate: float | None, held: bool, now: float) -> None:
+    if estimate is not None:
+      self.estimates.append(estimate)
+    if held:
+      self.held.append(now)
+    while self.held and now - self.held[0] > max(self.UP_WINDOW, self.DOWN_QUIET):
+      self.held.popleft()
+
+  @staticmethod
+  def _pct(values, q: float) -> float:
+    s = sorted(values)
+    return s[int(q * (len(s) - 1))]
+
+  def decide(self, pipelined: bool, now: float) -> str | None:
+    """Why to switch now, or None to stay."""
+    if not pipelined:
+      recent = sum(1 for t in self.held if now - t <= self.UP_WINDOW)
+      if recent >= self.UP_HELD:
+        return f'{recent} held frames in {self.UP_WINDOW:.0f} s'
+      last = list(self.estimates)[-self.UP_FRAMES:]
+      if len(last) >= self.UP_FRAMES and self._pct(last, self.UP_P90) > self.UP_LINE:
+        return f'p90 of the last {self.UP_FRAMES} frames {self._pct(last, self.UP_P90) * 1e3:.1f} ms'
+      return None
+    if now - self.switched < self.DWELL or len(self.estimates) < self.DOWN_FRAMES:
+      return None
+    if any(now - t <= self.DOWN_QUIET for t in self.held):
+      return None
+    p99 = self._pct(self.estimates, self.DOWN_P99)
+    if p99 < self.DOWN_LINE:
+      return f'p99 of the last {self.DOWN_FRAMES} frames {p99 * 1e3:.1f} ms'
+    return None
+
+  def switch(self, now: float) -> None:
+    self.switched = now
+    self.switches += 1
+    self.estimates.clear()
 
 
 @dataclass(frozen=True)
@@ -150,6 +229,60 @@ TELEMETRY_PERIOD = 1.0
 RTT_LOG_PERIOD = 10.0
 # frames Trips keeps the timings of: a minute at 20 Hz
 TRIPS_KEPT = 1200
+# HOLD_STATUS to the server: how often, and over how many of the last frames its percentiles are
+HOLD_STATUS_PERIOD = 1.0
+HOLD_STATUS_FRAMES = 200
+# frames whose warp start and send are kept for the pipelined status (_frame_times)
+FRAME_TIMES_KEPT = 16
+# frames the black box keeps (BlackBox): 2 s, longer than a hand-back's run
+BLACKBOX_FRAMES = 40
+# the phone's own state (its telemetry) the black box's header carries
+BLACKBOX_PHONE_KEYS = ('app', 'carplay', 'phone_scene', 'locked', 'keepalive', 'keepalive_restarts',
+                       'keepalive_last', 'thermal', 'low_power', 'link_iface',
+                       # its own timings over its last second (jetlink-vf c14337c), ms
+                       'recv_p50_ms', 'recv_max_ms', 'decode_p50_ms', 'decode_max_ms', 'queue_max_ms',
+                       'reply_max_ms', 'gap_max_ms', 'frames',
+                       # its TCP receive side (jetlink-vf 9d5f9bf): window, unread backlog, buffer, its rtt
+                       'rcv_wnd_min_kb', 'backlog_max_kb', 'rcvbuf_kb', 'srtt_ms')
+
+
+class BlackBox:
+  """The last BLACKBOX_FRAMES frames as the comma saw them, to the log when
+  the large model hands back or lets go: enough to say which end a run of
+  held frames came from. Per frame: was it sent, held and how old the plan
+  was, how long the frame waited, the server's own time on the newest reply,
+  and the socket then (Transport.link_sample): bytes not yet acked by the
+  phone (still on their way to it) and received but unread, segments
+  unacked and lost, retransmits since the frame before, ms since the
+  phone's last ACK and last data, and the kernel's rtt. One getsockopt and
+  two ioctls a frame."""
+
+  def __init__(self):
+    self.rows: deque[str] = deque(maxlen=BLACKBOX_FRAMES)
+    self._retrans: int | None = None
+    self._t0: float | None = None
+
+  def note(self, frame_id: int, sent: bool, held: bool, age: int | None, t0: float, t4: float,
+           server_us: int, sample) -> None:
+    gap = 0.0 if self._t0 is None else (t0 - self._t0) * 1e3
+    self._t0 = t0
+    row = (f"{frame_id}{'H' if held else '.'}{'-' if age is None else age}{'' if sent else 'S'}"
+           f" g{gap:.0f} w{(t4 - t0) * 1e3:.0f} s{server_us / 1e3:.0f}")
+    if sample is not None:
+      outq, inq, unacked, lost, retrans, ack_ago, data_ago, rtt_us = sample
+      new = 0 if self._retrans is None else retrans - self._retrans
+      self._retrans = retrans
+      row += (f" o{outq // 1024} i{inq // 1024} u{unacked} l{lost} r{new} a{ack_ago} d{data_ago}"
+              f" t{rtt_us / 1e3:.0f}")
+    self.rows.append(row)
+
+  def line(self, why: str, phone: dict | None) -> str:
+    state = ' '.join(f'{k}={phone[k]}' for k in BLACKBOX_PHONE_KEYS if phone and k in phone)
+    return (f"jetlink: blackbox ({why}) phone [{state}] frame held/age S=unsent g=gap w=wait s=server"
+            f" o=outq_kb i=inq_kb u=unacked l=lost r=retrans a=ack_ago_ms d=data_ago_ms t=rtt_ms: "
+            + ' | '.join(self.rows))
+# seconds HOLD_STATUS repeats a command's outcome, so a lost status still says it
+CMD_SHOWN = 5.0
 
 
 class Trips:
@@ -173,6 +306,11 @@ class Trips:
       self.over += 1
     self._whole_ms.append(whole_s * 1e3)
     self._server_ms.append(server_us / 1e3)
+
+  def recent_ms(self, n: int) -> list[float]:
+    """The whole frame (warp start to reply) of the last `n` frames, ms."""
+    k = min(n, len(self._whole_ms))
+    return list(self._whole_ms)[-k:] if k else []
 
   def summary(self) -> dict:
     """frames, over, held, span_s, and over the frames kept: p50_ms, p99_ms,
@@ -217,8 +355,35 @@ class JetlinkModelState:
   prev_desire: np.ndarray  # for tracking the rising edge of the pulse
 
   def __init__(self, client, spec, warp, *, face, log, event, ahead=None, rules: HoldRules | None = None,
-               pipeline: bool = False):
+               pipeline: bool = False, auto_pipeline: bool = False, adaptive: bool = False,
+               car_status: Callable[[], dict] | None = None,
+               command: Callable[[dict], str] | None = None):
     self._log = log
+    # the car's side of HOLD_STATUS (engaged, wheel, set speed), and what
+    # answers the phone's COMMANDs; both the openpilot side's, None is none
+    self._car_status = car_status
+    # what HOLD_STATUS's percentiles are of, ms: a fresh frame's whole run
+    # (as Trips), a pipelined one's answer from its own warp's start, against
+    # the same hold_ms. Trips of a pipelined frame are only its own wait,
+    # capped at PIPELINE_HOLD, which put the margin at ~49 ms whatever the
+    # link did (drive 2026-12-15: ~20 hand-backs under a margin of ~49 ms)
+    self._status_ms: deque[float] = deque(maxlen=HOLD_STATUS_FRAMES)
+    # the warp start and the send of the last frames, by frame id
+    self._frame_times: dict[int, tuple[float, float]] = {}
+    # the last frames for the log at a hand-back (BlackBox)
+    self.blackbox = BlackBox()
+    self._blackbox_dumped = False
+    # the joining model's hand-backs, for the phone (JoiningModelState._handback_status)
+    self.handback_status: Callable[[], dict] | None = None
+    self._command = command
+    # {id, result} of the phone's last command, said in HOLD_STATUS for CMD_SHOWN
+    self._cmd_result: dict | None = None
+    self._cmd_at = 0.0
+    # the last end() was the shadow's, behind the small model (driving 'small')
+    self._unused = False
+    # pipelined only while the phone is slow; starts pipelined (AutoPipeline)
+    self.auto = AutoPipeline(time.monotonic()) if auto_pipeline else None
+    self._rtt_seen = 0
     # publish the previous frame's answer, shifted PIPELINE_SHIFT (see there)
     self.pipeline = pipeline
     # (frame_id, seq) of the frame sent before this one, while pipelined
@@ -226,6 +391,12 @@ class JetlinkModelState:
     # frames between the plan published and this frame, while pipelined: 1
     # on time, more for a held one (unknown counts as 1), at most MAX_PLAN_AGE
     self.plan_age = 1
+    # each frame its own answer when on time, else the newest, shifted (ADAPTIVE_HOLD)
+    self.adaptive = adaptive and not pipeline
+    # per frame: whether each of the last frames published its own answer
+    self._fresh: deque[bool] = deque(maxlen=HOLD_STATUS_FRAMES)
+    if self.adaptive:
+      self.plan_age = 0
     # when held frames hand back (HoldRules); None is the strict constants
     self.rules = rules
     # warps each frame before camerad publishes it and sends it ahead, when
@@ -244,17 +415,22 @@ class JetlinkModelState:
     self.LONG_SMOOTH_SECONDS = face.long_smooth_seconds
     self.PLANPLUS_CONTROL = 1.0
     self.get_action_from_model = face.get_action_from_model
-    if pipeline:
+    if pipeline or self.adaptive:
       inner = face.get_action_from_model
 
       def shifted(model_output, prev_action, lat_action_t, long_action_t, *rest):
         # the plan published is one frame old, or more when held: read it as
-        # many frames further along
+        # many frames further along. Fresh (AutoPipeline), as it is
+        if not self.pipeline and not self.adaptive:
+          return inner(model_output, prev_action, lat_action_t, long_action_t, *rest)
         shift = PIPELINE_SHIFT * self.plan_age
         return inner(model_output, prev_action, lat_action_t + shift, long_action_t + shift, *rest)
       self.get_action_from_model = shifted
-      log.warning("jetlink: pipelined: each frame publishes the previous frame's answer, %.0f ms further along",
-                  PIPELINE_SHIFT * 1e3)
+      log.warning("jetlink: pipelined%s: each frame publishes the previous frame's answer, %.0f ms further along",
+                  ' while the phone is slow' if auto_pipeline else '', PIPELINE_SHIFT * 1e3)
+    if self.adaptive:
+      log.warning("jetlink: per frame: each frame publishes its own answer when it is back within %.0f ms, "
+                  "else the previous frame's, %.0f ms further along", ADAPTIVE_HOLD * 1e3, PIPELINE_SHIFT * 1e3)
 
     self.client = client
     self.spec = spec
@@ -299,6 +475,9 @@ class JetlinkModelState:
     # a row; `behind` says why it should hand back after the last frame
     self._holds: deque[float] = deque()
     self._holds_in_a_row = 0
+    # HOLD_STATUS: when last sent, and the longest run of held frames since
+    self._last_status_sent = 0.0
+    self._status_in_a_row_max = 0
     # held frames of the proof past its settling frames, all and running
     self._proving_holds = 0
     self._proving_run = 0
@@ -329,6 +508,25 @@ class JetlinkModelState:
       self._event("jetlinkSend", nonce=self.client.nonce, frame=self._frame_id, totals=self.client.t.send_totals.copy(),
                   **send, **getattr(self.client, 'codec_stats', dict)())
 
+  def _lan_status(self) -> dict:
+    # Once per status or log interval. Re-read the adapter's rates: a link
+    # that renegotiated after the dial must show its current speed, not the
+    # one it had when the phone first answered. Report actual accepted early
+    # warps, not just the server's capability (camera preparation may fail).
+    info = getattr(self.client, 'lan_info', None)
+    if not isinstance(info, dict) or not info:
+      return {}
+    refresh = getattr(self.client, 'lan_refresh', None)
+    if callable(refresh):
+      try:
+        info = refresh() or info
+      except Exception:
+        # the cached snapshot still names the interface
+        pass
+    ahead = self.ahead
+    return {**info, 'compressed': bool(self.client.compress), 'ahead': ahead is not None,
+            'used': getattr(ahead, 'used', 0), 'missed': getattr(ahead, 'missed', 0)}
+
   def _log_rtt(self) -> None:
     """Every RTT_LOG_PERIOD, one line of the round trips of the frames
     answered in it, the server's time and the link's apart, with frames
@@ -342,7 +540,86 @@ class JetlinkModelState:
     if stats:
       stats.update(getattr(self.client, 'codec_stats', dict)())
       stats.update(getattr(self.client.t, 'radio_stats', dict)())
+      # pipelined, a reply is read a frame after its send whenever it came, so
+      # rtt (and link) are ~50 ms by construction there, not the link's time
+      stats['pipelined'] = int(bool(self.pipeline))
+      stats.update({f'lan_{k}': v for k, v in self._lan_status().items()})
       self._log.warning("jetlink: rtt %s", ' '.join(f'{k}={v}' for k, v in stats.items()))
+      phone = self.client.last_state or {}
+      blackbox_file.FILE.write(f"rtt frame={self._frame_id} " + ' '.join(f'{k}={v}' for k, v in stats.items())
+                               + ' phone ' + ' '.join(f'{k}={phone[k]}' for k in BLACKBOX_PHONE_KEYS if k in phone))
+
+  def hold_status(self) -> dict:
+    """How near the large model is to handing back, as this comma decides it
+    (_note_hold): the hold line a frame's reply must beat, from its warp's
+    start, the last frames against it, and held frames against the limits at
+    this speed. For the phone to show (JetlinkClient.hold_status)."""
+    rules = self.rules or strict()
+    in_a_row, allowed = self._hold_limits(rules)
+    now = time.monotonic()
+    while self._holds and now - self._holds[0] > HOLD_WINDOW:
+      self._holds.popleft()
+    # per frame, an answer is in time until the next frame's line: one frame
+    # late is a plan read further along, not a hold (as pipelined)
+    hold_ms = (SLOW_FRAME + PIPELINE_HOLD if self.pipeline else SLOW_FRAME + ADAPTIVE_HOLD if self.adaptive
+               else HOLD_FRAME) * 1e3
+    out = {'hold_ms': round(hold_ms, 1), 'pipelined': bool(self.pipeline), 'auto': self.auto is not None or self.adaptive,
+           'per_frame': self.adaptive, 'fresh_pct': self._fresh_pct(),
+           'held_window': len(self._holds), 'held_allowed': allowed, 'window_s': HOLD_WINDOW,
+           'in_a_row': self._holds_in_a_row, 'in_a_row_max': self._status_in_a_row_max, 'in_a_row_limit': in_a_row,
+           'fast': self.v_ego is None or self.v_ego >= rules.slow_speed, 'frame': self._frame_id,
+           'driving': 'small' if self._unused else 'big'}
+    if lan := self._lan_status():
+      out['lan'] = lan
+    if self._car_status is not None:
+      try:
+        out.update(self._car_status())
+      except Exception as e:
+        self._log.warning("jetlink: car status failed: %s: %s", type(e).__name__, e)
+    if self.handback_status is not None:
+      try:
+        out.update(self.handback_status())
+      except Exception as e:
+        self._log.warning("jetlink: hand-back status failed: %s: %s", type(e).__name__, e)
+    if self._cmd_result is not None and now - self._cmd_at <= CMD_SHOWN:
+      # the car's own word on the same or a later command (pressing, done) wins
+      car = out.get('cmd')
+      if not isinstance(car, dict) or not isinstance(car.get('id'), int) or car['id'] < (self._cmd_result.get('id') or 0):
+        out['cmd'] = self._cmd_result
+    whole = sorted(self._status_ms)
+    if whole:
+      p99 = whole[int(0.99 * (len(whole) - 1))]
+      out.update(frames=len(whole), p50_ms=round(whole[len(whole) // 2], 1), p99_ms=round(p99, 1),
+                 max_ms=round(whole[-1], 1), margin_ms=round(hold_ms - p99, 1))
+    return out
+
+  def _take_command(self) -> None:
+    """Answer the phone's newest command, if one came: the openpilot side
+    decides (and, for now, only logs); its outcome goes out at once."""
+    take = getattr(self.client, 'take_command', None)
+    cmd = take() if take is not None else None
+    if cmd is None:
+      return
+    if self._command is None:
+      result = 'rejected:unsupported'
+    else:
+      try:
+        result = str(self._command(cmd))
+      except Exception as e:
+        self._log.warning("jetlink: command %s failed: %s: %s", cmd, type(e).__name__, e)
+        result = 'rejected:error'
+    self._cmd_result, self._cmd_at = {'id': cmd.get('id'), 'result': result}, time.monotonic()
+    self._event('jetlinkCommand', cmd=str(cmd.get('cmd')), id=cmd.get('id'), result=result)
+    self._last_status_sent = 0.0   # say it now, not up to a second later
+
+  def _send_hold_status(self) -> None:
+    self._status_in_a_row_max = max(self._status_in_a_row_max, self._holds_in_a_row)
+    now = time.monotonic()
+    if now - self._last_status_sent < HOLD_STATUS_PERIOD or not hasattr(self.client, 'hold_status'):
+      return
+    self._last_status_sent = now
+    self.client.hold_status(self.hold_status())
+    self._status_in_a_row_max = 0
 
   def prepare(self, bufs: dict, transforms: dict[str, np.ndarray], inputs: dict[str, np.ndarray]) -> None:
     """Take this frame up: start the warp, and while the GPU runs it, read
@@ -373,8 +650,10 @@ class JetlinkModelState:
     t1 = time.perf_counter()
     # the GPU is warping; nothing below is an input to it
     self.client.drain()
+    self._take_command()
     self.log_telemetry()
     self._log_rtt()
+    self._send_hold_status()
 
     # Model decides when action is completed, so desire input is just a pulse triggered on rising edge.
     # Under whichever name the loop keyed it: stock modeld's desire_pulse, or a modeld_v2 bundle's own
@@ -414,6 +693,8 @@ class JetlinkModelState:
       self._log.warning("jetlink: frame %d send failed: %s", self._frame_id, getattr(self.client.t, 'last_send', {}))
       raise
     frame.sent = time.perf_counter()
+    self._frame_times[self._frame_id] = (frame.t0, frame.sent)
+    self._frame_times.pop(self._frame_id - FRAME_TIMES_KEPT, None)
     if frame.seq is not None:
       self._need_reset = False
     if self.ahead is not None and (self._can_hold or not getattr(self.client.t, 'datagrams', False)):
@@ -436,6 +717,7 @@ class JetlinkModelState:
     has none. Waiting out the round trip after the small model's own frame
     dropped a camera frame on every attempt."""
     frame, self._frame = self._frame, None
+    self._unused = unused
     # publish health while the Jetson works
     if after_enqueue is not None:
       after_enqueue()
@@ -447,7 +729,7 @@ class JetlinkModelState:
       model_output = None   # not sent (see send): held
     else:
       if self._can_hold:
-        hold = self._hold_left(frame)
+        hold = self._hold_left(frame, ADAPTIVE_HOLD if self.adaptive and not unused else HOLD_FRAME)
       elif unused and HOLD_FRAME:
         hold = max(0.0, self._hold_left(frame))
       else:
@@ -460,8 +742,25 @@ class JetlinkModelState:
         raise
     t4 = time.perf_counter()
     held = self.held = model_output is None
-    self.behind = self._note_hold(held, self._plan_age(held))
+    age = self._plan_age(held)
+    if self.adaptive:
+      self.plan_age = 0 if not held else 1 if age is None else min(max(age, 1), MAX_PLAN_AGE)
+      if not unused:
+        self._fresh.append(not held)
+    self.behind = self._note_hold(held, age)
     self.trips.record(t4 - frame.t0, self.client.last_timings[2])
+    if self.adaptive and held:
+      # the answer published, a frame late, from its own warp's start (or the
+      # wait of the first unanswered, past hold_ms): its wait for this frame's
+      # own is always the line, which put every late frame at 41 of 40 ms
+      answered = getattr(self.client, 'last_frame_id', None)
+      trip = self._pipelined_trip(answered, age is None or age >= 2, t4)
+      if trip is not None:
+        self._status_ms.append(trip * 1e3)
+    else:
+      self._status_ms.append((t4 - frame.t0) * 1e3)
+    self._note_box(frame, held, self._plan_age(held) if held else 0, t4)
+    self._auto_pipeline(frame, held)
     if held and self.client.last_output is None:
       # unused, and nothing back yet: its reply is read by the next frame's drain
       return None
@@ -486,7 +785,75 @@ class JetlinkModelState:
     self.plan_age = 1 if age is None else min(max(age, 1), MAX_PLAN_AGE)
     self.behind = self._note_hold(held, age)
     self.trips.record(t4 - frame.t0, self.client.last_timings[2])
-    return self._published(frame, held, None, waiting_from, t4, pipelined=True)
+    self._note_box(frame, held, age, t4)
+    trip = self._pipelined_trip(answered, held, t4)
+    if trip is not None:
+      self._status_ms.append(trip * 1e3)
+    outputs = self._published(frame, held, None, waiting_from, t4, pipelined=True)
+    self._auto_pipeline(frame, held)
+    return outputs
+
+  def _note_box(self, frame: Frame, held: bool, age: int | None, t4: float) -> None:
+    """This frame into the black box, and the box to the log on the frame
+    that says the large model is behind (once per model state)."""
+    try:
+      sample = getattr(getattr(self.client, 't', None), 'link_sample', lambda: None)()
+      self.blackbox.note(self._frame_id, frame.seq is not None, held, age, frame.t0, t4,
+                         self.client.last_timings[2], sample)
+    except Exception as e:   # never the frame's problem
+      self._log.warning("jetlink: black box failed: %s: %s", type(e).__name__, e)
+      return
+    if self.behind and not self._blackbox_dumped:
+      self.dump_blackbox(self.behind)
+
+  def dump_blackbox(self, why: str) -> None:
+    """The black box to the log, once per model state: at its hand-back or
+    let-go, or (from the joining model) a failed link."""
+    if self._blackbox_dumped or not self.blackbox.rows:
+      return
+    self._blackbox_dumped = True
+    line = self.blackbox.line(why, getattr(self.client, 'last_state', None))
+    self._log.warning("%s", line)
+    blackbox_file.FILE.write(line)
+
+  def _fresh_pct(self) -> float | None:
+    """Per frame: of the last frames, how many published their own answer, %."""
+    if not self.adaptive or not self._fresh:
+      return None
+    return round(100.0 * sum(self._fresh) / len(self._fresh), 1)
+
+  def _pipelined_trip(self, answered: int | None, held: bool, now: float) -> float | None:
+    """For HOLD_STATUS, pipelined: the newest answer's round trip from its
+    frame's warp start (its send's delay plus the client's last_rtt), or for
+    a held frame the time the first unanswered frame has waited so far,
+    which is past hold_ms. None when the frames' times are not known."""
+    if held:
+      times = self._frame_times.get((answered or 0) + 1)
+      return None if times is None else now - times[0]
+    times = self._frame_times.get(answered) if answered is not None else None
+    if times is None:
+      return None
+    return (times[1] - times[0]) + getattr(self.client, 'last_rtt', 0.0)
+
+  def _auto_pipeline(self, frame: Frame, held: bool) -> None:
+    """Note this frame for AutoPipeline and switch for the next one if it says so."""
+    if self.auto is None:
+      return
+    count = getattr(self.client, 'rtt_count', 0)
+    estimate = None
+    if count != self._rtt_seen and frame.seq is not None:
+      self._rtt_seen = count
+      estimate = (frame.sent - frame.t0) + getattr(self.client, 'last_rtt', 0.0)
+    now = time.monotonic()
+    self.auto.note(estimate, held, now)
+    why = self.auto.decide(self.pipeline, now)
+    if why is None:
+      return
+    self.auto.switch(now)
+    self.pipeline = not self.pipeline
+    self.plan_age = 1
+    self._log.warning("jetlink: %s from the next frame: %s", 'pipelined' if self.pipeline else 'fresh', why)
+    self._event("jetlinkPipeline", pipelined=self.pipeline, why=why, frame=self._frame_id)
 
   def _published(self, frame: Frame, held: bool, model_output, waiting_from: float, t4: float,
                  pipelined: bool = False) -> dict[str, np.ndarray]:
@@ -534,9 +901,9 @@ class JetlinkModelState:
     return bool(HOLD_FRAME) and self.client.last_output is not None
 
   @staticmethod
-  def _hold_left(frame) -> float:
+  def _hold_left(frame, line: float | None = None) -> float:
     """What is left of the hold for `frame`, from its warp's start."""
-    return HOLD_FRAME - (time.perf_counter() - frame.t0)
+    return (HOLD_FRAME if line is None else line) - (time.perf_counter() - frame.t0)
 
   def _plan_age(self, held: bool) -> int | None:
     """How many frames old the plan this frame publishes is: 0 on time, None

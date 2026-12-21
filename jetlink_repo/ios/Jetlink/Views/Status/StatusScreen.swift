@@ -3,12 +3,14 @@ import JetlinkUI
 import SwiftUI
 import UIKit
 
-/// The Status tab: the headroom and everything behind it, under a large title
-/// whose subtitle says where things stand.
-struct StatusScreen: View {
+/// Everything behind the Drive tab: the headroom, history, link, device and
+/// power cards. Reached from the Drive toolbar so the driver's screen stays
+/// about driving.
+struct DiagnosticsScreen: View {
   @Environment(AppModel.self) private var app
   @Environment(\.verticalSizeClass) private var verticalSizeClass
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+  @Environment(\.dismiss) private var dismiss
   @Binding var tab: RootView.Tab
 
   var body: some View {
@@ -17,7 +19,7 @@ struct StatusScreen: View {
     let landscape = arrangement == .sideways
     NavigationStack {
       StatusContent(state: state, arrangement: arrangement, actions: actions)
-        .navigationTitle("Jetlink")
+        .navigationTitle("Diagnostics")
         .navigationSubtitle(state.subtitle)
         .toolbarTitleDisplayMode(landscape ? .inline : .large)
         .toolbar {
@@ -28,11 +30,12 @@ struct StatusScreen: View {
               Label("Logs", systemImage: "doc.text")
             }
           }
+          ToolbarItem(placement: .topBarLeading) {
+            Button("Done") { dismiss() }
+          }
         }
     }
-    // On its side an iPhone is a dashboard: nothing but the numbers. An
-    // iPad keeps its tabs in any shape of window.
-    .toolbarVisibility(landscape && !ThisDevice.isPad ? .hidden : .automatic, for: .tabBar)
+    .sensoryFeedback(.impact, trigger: state.paused)
     .sensoryFeedback(trigger: state.link.state) { old, new in
       if new == .connected { return .success }
       if old == .connected { return .warning }
@@ -54,7 +57,16 @@ struct StatusScreen: View {
       openModels: { tab = .models },
       retry: retry,
       openSettings: openSettings,
-      refreshCatalog: { app.models.refreshCatalog() })
+      refreshCatalog: { app.models.refreshCatalog() },
+      enterDrivingMode: { app.drivingMode = true },
+      resume: {
+        app.server.resume()
+        app.sync()
+      },
+      stop: { app.server.pause(); app.sync() },
+      setSpeed: { app.server.setSpeed($0) },
+      retryLAN: { app.server.retryLAN() },
+      switchToLAN: { app.server.switchToLAN(); app.sync() })
   }
 
   private func useDefault() {

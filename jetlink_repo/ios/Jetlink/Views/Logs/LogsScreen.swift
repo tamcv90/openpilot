@@ -53,7 +53,7 @@ struct LogsScreen: View {
     .navigationBarTitleDisplayMode(.inline)
     .toolbar {
       ToolbarItem(placement: .topBarTrailing) {
-        ShareLink(item: logs.lines.joined(separator: "\n"), preview: SharePreview("Jetlink Logs"))
+        ShareLink(item: logs.lines.joined(separator: "\n"), preview: SharePreview("Jetpilot Logs"))
           .disabled(logs.lines.isEmpty)
       }
       ToolbarItem(placement: .topBarTrailing) {

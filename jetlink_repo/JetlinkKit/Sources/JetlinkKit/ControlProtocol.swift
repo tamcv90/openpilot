@@ -50,13 +50,21 @@ public struct LinkEvent: Codable, Sendable, Equatable {
   /// "provision" for the parked model fetch. Nil before any hello, as on the
   /// phone's call the comma holds unread while parked.
   public let client: String?
+  /// This end's own address on a TCP link ("192.168.61.2"), from
+  /// `getsockname`: which of the phone's networks the comma came in on, Wi-Fi,
+  /// the Personal Hotspot or a LAN adapter (`LinkMedium.phoneTitle`). Nil over
+  /// USB and from a server older than the field.
+  public let local: String?
 
-  public init(state: LinkState, detail: String, peer: String?, medium: String? = nil, client: String? = nil) {
+  public init(
+    state: LinkState, detail: String, peer: String?, medium: String? = nil, client: String? = nil, local: String? = nil
+  ) {
     self.state = state
     self.detail = detail
     self.peer = peer
     self.medium = medium
     self.client = client
+    self.local = local
   }
 
   public static let waiting = LinkEvent(state: .waiting, detail: "", peer: nil)
@@ -137,6 +145,61 @@ public enum LinkMedium: String, Codable, Sendable, CaseIterable {
 
   /// `advice(cable:)` for a host on the vendor interface, as the Mac shows it.
   public var advice: String? { advice(cable: false) }
+
+  /// The link as the phone names it. A TCP link is named by the network it
+  /// came in on, found from its local address among the phone's interfaces
+  /// (name, IPv4 address): en0 is Wi-Fi, bridge* the Personal Hotspot, the
+  /// comma's cable network USB, and any other a LAN adapter, such as the
+  /// comma's USB Ethernet one iOS calls "USB 10/100/1000 LAN". With no local
+  /// address, or none the phone still has, Wi-Fi as before the field.
+  public func phoneTitle(local: String?, interfaces: [(name: String, address: String)]) -> String {
+    guard self == .tcp else { return title }
+    guard let local else { return "Wi-Fi" }
+    if local.hasPrefix(Self.cableNetwork) { return "USB" }
+    guard let name = interfaces.first(where: { $0.address == local })?.name else { return "Wi-Fi" }
+    if name == "en0" { return "Wi-Fi" }
+    if name.hasPrefix("bridge") { return "Personal Hotspot" }
+    return "LAN"
+  }
+}
+
+/// The phone's incoming TCP listener. Never widen a missing address to all interfaces.
+public enum PhoneNetwork: String, CaseIterable, Sendable {
+  case automatic, lan, wifi
+
+  /// A local Ethernet link may have an IPv4 address but no default route.
+  /// Prefer the adapter iOS identified, then a numbered iPhone en adapter.
+  /// The caller supplies only non-USB, non-Wi-Fi, non-tunnel addresses.
+  public static func ethernetHost(
+    candidates: [(name: String, address: String)], wiredNames: Set<String>, lastConnected: String?
+  ) -> String? {
+    let eligible = candidates.filter { name, ip in
+      guard name != "en0", !ip.hasPrefix(LinkMedium.cableNetwork), ip != "0.0.0.0" else { return false }
+      let number = name.hasPrefix("en") ? Int(name.dropFirst(2)) : nil
+      return wiredNames.contains(name) || (number ?? 0) > 0
+    }
+    // A transient link-local alias should not hide the configured LAN address.
+    let configured = eligible.filter { !$0.address.hasPrefix("169.254.") }
+    let pool = configured.isEmpty ? eligible : configured
+    return pool.first { $0.address == lastConnected }?.address
+      ?? pool.first { wiredNames.contains($0.name) }?.address
+      ?? pool.first?.address
+  }
+
+  /// A session on Wi-Fi or the hotspot while the phone also has an Ethernet
+  /// address can be moved to the cable. Only Auto: the other choices already
+  /// name their network.
+  public func offersLAN(linkTitle: String?, ethernet: String?) -> Bool {
+    self == .automatic && ethernet != nil && (linkTitle == "Wi-Fi" || linkTitle == "Personal Hotspot")
+  }
+
+  public func listenerHost(ethernet: String?, wifi: String?) -> String? {
+    switch self {
+    case .automatic: return "0.0.0.0"
+    case .lan: return ethernet
+    case .wifi: return wifi
+    }
+  }
 }
 
 public struct EngineEvent: Codable, Sendable, Equatable {
@@ -217,9 +280,57 @@ public struct StatsEvent: Codable, Sendable, Equatable {
   public let totalMs: Total?
   /// The model run, as the backend times it.
   public let gpuMs: Mean?
+  /// Frame latency: from a frame's first byte read (its first piece, for a
+  /// frame sent ahead in FRAME_PARTs, else its INFER_REQ) to its reply sent.
+  /// Over `servedMs` it adds the pieces, the vision trunk run ahead of the
+  /// request and the request's wait to be read and for the lock. Nil from a
+  /// server that does not send it; `frameLatencyMs` falls back to `replyTimeMs`.
+  public let frameMs: Total?
+  /// Means that add up to `frameMs.mean`.
+  public let frameStagesMs: FrameStages?
+  /// Reply time: from the INFER_REQ's arrival to its INFER_RESP sent: the
+  /// wait unread in the socket behind the vision trunk, the lock wait, the
+  /// model and the send. The comma's hold clock runs from its
+  /// request to this reply, so the Headroom is measured on it (with the
+  /// network hop, which this end cannot see, on top). Nil from a server
+  /// that does not send it; `replyTimeMs` falls back to `servedMs`.
+  public let replyMs: Total?
+
+  /// A frame's way from its first byte to its reply, in means: the pieces
+  /// coming in (and decoding), the vision trunk run ahead, waiting for the
+  /// request to be read, waiting for the lock, the model (`servedMs` less
+  /// the send), and the send.
+  public struct FrameStages: Codable, Sendable, Equatable {
+    public let pieces: Double
+    public let vision: Double
+    public let request: Double
+    public let lock: Double
+    public let model: Double
+    public let send: Double
+
+    public init(pieces: Double, vision: Double, request: Double, lock: Double, model: Double, send: Double) {
+      self.pieces = pieces
+      self.vision = vision
+      self.request = request
+      self.lock = lock
+      self.model = model
+      self.send = send
+    }
+  }
+
+  /// What the comma waits for a frame's reply, as far as this end can tell:
+  /// the reply time, or the served time from a server without it. The
+  /// Headroom is the hold mark for the link less its p99
+  /// (`FrameBudgetView.holdMs(pipelined:)`: 46 ms not pipelined, 80 pipelined).
+  public var replyTimeMs: Total { replyMs ?? servedMs }
+
+  /// The frame's whole way from its first byte, for diagnosis: frame
+  /// latency, or the reply time without it.
+  public var frameLatencyMs: Total { frameMs ?? replyTimeMs }
 
   public init(
-    frames: Int, fps: Double, servedMs: Total, stagesMs: Stages, slow: Int, windowS: Double, totalMs: Total? = nil, gpuMs: Mean? = nil
+    frames: Int, fps: Double, servedMs: Total, stagesMs: Stages, slow: Int, windowS: Double, totalMs: Total? = nil, gpuMs: Mean? = nil,
+    frameMs: Total? = nil, frameStagesMs: FrameStages? = nil, replyMs: Total? = nil
   ) {
     self.frames = frames
     self.fps = fps
@@ -229,6 +340,9 @@ public struct StatsEvent: Codable, Sendable, Equatable {
     self.windowS = windowS
     self.totalMs = totalMs
     self.gpuMs = gpuMs
+    self.frameMs = frameMs
+    self.frameStagesMs = frameStagesMs
+    self.replyMs = replyMs
   }
 }
 
@@ -285,11 +399,16 @@ public struct InventoryDisk: Codable, Sendable, Equatable {
   public let modelsBytes: Int64
   public let enginesBytes: Int64
   public let freeBytes: Int64
+  /// The Neural Engine's compiled copies in the app's caches
+  /// (NeuralEngineCache); nil, and not sent, where there are none, so a
+  /// Jetson's or an Android server's payload is the one it always was.
+  public let neuralEngineBytes: Int64?
 
-  public init(modelsBytes: Int64, enginesBytes: Int64, freeBytes: Int64) {
+  public init(modelsBytes: Int64, enginesBytes: Int64, freeBytes: Int64, neuralEngineBytes: Int64? = nil) {
     self.modelsBytes = modelsBytes
     self.enginesBytes = enginesBytes
     self.freeBytes = freeBytes
+    self.neuralEngineBytes = neuralEngineBytes
   }
 }
 
@@ -318,8 +437,13 @@ public struct CatalogModel: Codable, Sendable, Equatable, Identifiable {
   public let index: Int
   public let sha256: String?
   public let bytes: Int64?
+  /// The model index's folder for it ("Master Models", "Other Models"); nil
+  /// from a server that predates the index.
+  public let folder: String?
 
-  public init(name: String, shortName: String, ref: String, buildTime: String, index: Int, sha256: String?, bytes: Int64?) {
+  public init(
+    name: String, shortName: String, ref: String, buildTime: String, index: Int, sha256: String?, bytes: Int64?, folder: String? = nil
+  ) {
     self.name = name
     self.shortName = shortName
     self.ref = ref
@@ -327,6 +451,7 @@ public struct CatalogModel: Codable, Sendable, Equatable, Identifiable {
     self.index = index
     self.sha256 = sha256
     self.bytes = bytes
+    self.folder = folder
   }
 }
 
@@ -699,7 +824,9 @@ public enum ControlCommand: Sendable, Equatable {
   case download(ref: String?, sha256: String?)
   case cancelDownload(sha256: String)
   case importModel(path: String)
-  case prepare(sha256: String, frameSkip: Int)
+  /// Use this model here: a pick the comma takes at its next hello. `ref`
+  /// is the catalog row chosen, for a model two rows share.
+  case prepare(sha256: String, frameSkip: Int, ref: String? = nil)
   case unload
   case forget(sha256: String, artifacts: Bool, model: Bool)
   case inventory
@@ -741,7 +868,9 @@ public enum ControlCommand: Sendable, Equatable {
     case "download": self = .download(ref: object["ref"] as? String, sha256: object["sha256"] as? String)
     case "cancel_download": self = .cancelDownload(sha256: try text("sha256"))
     case "import": self = .importModel(path: try text("path"))
-    case "prepare": self = .prepare(sha256: try text("sha256"), frameSkip: number("frame_skip")?.intValue ?? Pinned.defaultFrameSkip)
+    case "prepare":
+      self = .prepare(
+        sha256: try text("sha256"), frameSkip: number("frame_skip")?.intValue ?? Pinned.defaultFrameSkip, ref: object["ref"] as? String)
     case "unload": self = .unload
     case "forget": self = .forget(sha256: try text("sha256"), artifacts: flag("artifacts", true), model: flag("model", false))
     case "inventory": self = .inventory

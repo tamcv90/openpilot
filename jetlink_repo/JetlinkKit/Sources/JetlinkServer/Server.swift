@@ -37,7 +37,7 @@ public struct DialTarget: Sendable, Equatable, CustomStringConvertible {
 /// The jetlink server over TCP: a listener, one comma at a time, and the
 /// engine host they share. The Swift form of `server/main.py`'s `_serve`.
 ///
-/// One difference from the Python: a new connection takes over from the one
+/// Unlike the Python server, a new connection takes over from the one
 /// being served instead of waiting behind it. A comma only ever has one
 /// connection open, so a second one means the first is dead (a pulled cable
 /// the keepalive has not noticed yet), and the reconnect must not wait for it.
@@ -46,7 +46,7 @@ public struct DialTarget: Sendable, Equatable, CustomStringConvertible {
 /// USB gadget. Over a USB network link the comma listens and the phone dials
 /// it, so an accepted connection on the comma is the proof of a phone. A
 /// dialed connection is served the same way, and the listener stays open
-/// beside it for benches and a Mac on the LAN. The server can be the USB host
+/// beside it for test tools and a Mac on the LAN. The server can be the USB host
 /// instead, as the Python server is with `--transport usb`: it opens the
 /// gadget's vendor interface whenever the comma is on the bus.
 ///
@@ -54,7 +54,8 @@ public struct DialTarget: Sendable, Equatable, CustomStringConvertible {
 /// here knows which runtime runs the model or how a platform reaches USB.
 public final class Server: @unchecked Sendable {
   public struct Configuration: Sendable {
-    public var host: String
+    /// nil waits for the selected network to acquire an address.
+    public var host: String?
     public var port: UInt16
     public var cacheRoot: URL
     /// Start loading the engine that was loaded last, before a comma asks.
@@ -72,7 +73,7 @@ public final class Server: @unchecked Sendable {
     public var keepPlans: Int
 
     public init(
-      host: String = "0.0.0.0", port: UInt16 = Wire.defaultPort, cacheRoot: URL, preload: Bool = true, dial: DialTarget? = nil,
+      host: String? = "0.0.0.0", port: UInt16 = Wire.defaultPort, cacheRoot: URL, preload: Bool = true, dial: DialTarget? = nil,
       listen: Bool = true, usb: Bool = false, keepPlans: Int = CacheLayout.keepArtifacts
     ) {
       self.host = host
@@ -112,6 +113,7 @@ public final class Server: @unchecked Sendable {
   private let lock = NSLock()
   /// Internal so a test can end it under the accept loop.
   var listener: TCPListener?
+  private var listenerHost: String?
   /// The session being served, and the latch its end releases.
   private var current: (session: Session, done: Latch)?
   /// Held by `takeover` across the whole swap, the wait for the old session
@@ -135,6 +137,7 @@ public final class Server: @unchecked Sendable {
     configuration: Configuration, backend: any EngineBackend, gadget: (any GadgetSource)? = nil, hooks: ServerHooks = ServerHooks()
   ) throws {
     self.configuration = configuration
+    listenerHost = configuration.host
     self.dial = configuration.dial
     self.backend = backend
     self.gadget = gadget
@@ -163,9 +166,13 @@ public final class Server: @unchecked Sendable {
   }
 
   private func listen() throws {
-    let listener = try TCPListener(host: configuration.host, port: configuration.port)
     lock.lock()
-    if self.listener != nil {
+    let address = listenerHost
+    lock.unlock()
+    guard let address else { return }
+    let listener = try TCPListener(host: address, port: configuration.port)
+    lock.lock()
+    if self.listener != nil || listenerHost != address || stopped {
       // Listened again from two sides at once; the first one stands.
       lock.unlock()
       listener.close()
@@ -173,9 +180,9 @@ public final class Server: @unchecked Sendable {
     }
     self.listener = listener
     lock.unlock()
-    log.info("listening on \(configuration.host):\(listener.port)")
+    log.info("listening on \(address):\(listener.port)")
     if currentLink.state != .connected {
-      setLink(LinkEvent(state: .waiting, detail: "listening on \(configuration.host):\(listener.port)", peer: nil))
+      setLink(LinkEvent(state: .waiting, detail: "listening on \(address):\(listener.port)", peer: nil))
     }
     let thread = Thread { [self] in
       acceptLoop(listener)
@@ -198,13 +205,32 @@ public final class Server: @unchecked Sendable {
   /// Listens again after the old socket was taken away. The engine stays
   /// loaded. A server configured not to listen stays that way.
   public func reopenListener() throws {
+    try replaceListener(force: true, address: nil)
+  }
+
+  /// Change the listening socket only. An established session has its own socket.
+  public func setListenerHost(_ address: String?) throws {
+    try replaceListener(force: false, address: address)
+  }
+
+  private func replaceListener(force: Bool, address: String?) throws {
     guard configuration.listen else { return }
     lock.lock()
+    if !force {
+      if listenerHost == address && (listener != nil || address == nil) {
+        lock.unlock()
+        return
+      }
+      listenerHost = address
+    }
     let old = listener
     let isStopped = stopped
     listener = nil
     lock.unlock()
     guard !isStopped else { return }
+    if let old {
+      log.info("closing the old listening socket to listen again\(old.endReason.map { " (it had ended: \($0))" } ?? "")")
+    }
     old?.close()
     try listen()
   }
@@ -219,7 +245,7 @@ public final class Server: @unchecked Sendable {
     let isStopped = stopped
     lock.unlock()
     guard wasCurrent && !isStopped else { return }
-    log.warning("the listening socket went away; listening again")
+    log.warning("the listening socket went away (\(ended.endReason ?? "no reason")); listening again")
     ended.close()
     var backoff = Server.relistenBackoff.lowerBound
     while true {
@@ -257,6 +283,69 @@ public final class Server: @unchecked Sendable {
     return current?.session.frames ?? 0
   }
 
+  /// The reply times, in µs, of frames served after `cursor`, and the next
+  /// cursor: every frame once, for a trip's record.
+  public func replies(after cursor: Int) -> (us: [UInt32], next: Int) {
+    host.frameStats.replies(after: cursor)
+  }
+
+  /// Ends the comma's connection, if there is one, so it connects again and
+  /// says hello: what a changed HELLO_RESP setting needs to apply now. The
+  /// engine stays; the comma drives on its own model for a few seconds.
+  public func reconnectComma() {
+    lock.lock()
+    let session = current?.session
+    lock.unlock()
+    guard let session else { return }
+    log.info("closing the connection so the comma connects again (a setting changed)")
+    session.interrupt()
+  }
+
+  /// Sends a command to the connected comma once. False with no comma.
+  @discardableResult
+  public func send(_ command: CarCommand) -> Bool {
+    lock.lock()
+    let session = current?.session
+    lock.unlock()
+    guard let session else { return false }
+    do {
+      try session.command(command)
+      return true
+    } catch {
+      log.warning("command \(command.id) not sent: \(error)")
+      return false
+    }
+  }
+
+  /// Asks the comma to restart Ethernet autonegotiation on its LAN adapter.
+  /// False with no comma; the comma itself refuses while the car is not parked.
+  @discardableResult
+  public func send(_ command: LanRetryCommand) -> Bool {
+    lock.lock()
+    let session = current?.session
+    lock.unlock()
+    guard let session else { return false }
+    do {
+      try session.command(command)
+      return true
+    } catch {
+      log.warning("command \(command.id) not sent: \(error)")
+      return false
+    }
+  }
+
+  /// The comma's last HOLD_STATUS, if one came in the last `maxAge` seconds:
+  /// nil for a comma that does not send it, or a link that is down.
+  public func holdStatus(maxAge: TimeInterval = HoldStatus.freshFor) -> HoldStatus? {
+    host.holdStatus(maxAge: maxAge)
+  }
+
+  /// The comma's last HOLD_STATUS however old, and its age in seconds: the
+  /// hand-back counts outlive the quiet after a hand-back.
+  public func lastHoldStatus() -> (status: HoldStatus, ageS: TimeInterval)? {
+    host.lastHoldStatus()
+  }
+
   /// The frames served over the last `window` seconds, as one summary: the
   /// dashboard's headline, steadier than the once-a-second event.
   public func recentStats(window: TimeInterval) -> StatsEvent? {
@@ -265,10 +354,13 @@ public final class Server: @unchecked Sendable {
 
   /// Stops listening, dialing and serving. The engine stays loaded, for a
   /// server that will be started again; `shutdown()` releases it.
-  public func stop() {
+  public func stop(reason: String = "stopped") {
     lock.lock()
     stopped = true
     let listener = self.listener
+    if listener != nil || current != nil {
+      log.info("stops listening and serving: \(reason)")
+    }
     let session = current?.session
     self.listener = nil
     endServing()  // a session that ends after a stop says nothing
@@ -279,8 +371,8 @@ public final class Server: @unchecked Sendable {
   }
 
   /// `stop()`, release the engine and close the gadget: the process is ending.
-  public func shutdown() {
-    stop()
+  public func shutdown(reason: String = "shutting down") {
+    stop(reason: reason)
     host.close()
     gadget?.close()
   }
@@ -289,6 +381,10 @@ public final class Server: @unchecked Sendable {
 
   private func acceptLoop(_ listener: TCPListener) {
     while let transport = listener.accept() {
+      lock.lock()
+      let active = self.listener === listener && !stopped
+      lock.unlock()
+      guard active else { transport.close(); return }
       takeover(transport)
     }
   }

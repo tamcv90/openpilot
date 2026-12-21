@@ -29,16 +29,18 @@ from pathlib import Path
 
 from jetlink.openpilot.interface import MODES, PORT_MODES, WIFI_DIAL, Keys
 
-# With no dial file the wifi setting finds the phone itself, so choosing Wi-Fi
+# Where the wifi setting dials: with no dial file it finds the phone itself, so choosing Wi-Fi
 # in the panels is all it takes: the newest beacon a phone's app sends on any
 # network the comma is on (discovery), else the gateway on wlan0, which is the
 # phone on its own hotspot (an iPhone's is WIFI_DIAL), else WIFI_DIAL.
-# Where the wifi setting dials instead: one
-# line, "host[:port]" (a LAN with static addresses, 192.168.61.2), a network
-# interface whose default gateway is the phone (wlan0, on any phone's hotspot),
-# the phone's name on a network both are on (a car's router whose DNS knows
-# the phone, jetlink-phone.lan), or `auto` / `auto:<id>`: the phone found by
-# the beacons its app sends (discovery), on any network, set once.
+# A dial file names one or more servers instead. Each is "host[:port]" (a LAN with
+# static addresses, 192.168.61.2), a network interface whose default gateway is
+# the phone (wlan0, on any phone's hotspot), the phone's name on a network both are
+# on (a car's router whose DNS knows it, jetlink-phone.lan), or `auto` / `auto:<id>`:
+# the phone found by the beacons its app sends (discovery), on any network.
+# Several, by spaces, commas or lines, are tried in order, each only while its
+# link is up: "192.168.61.2 wlan0" dials the phone over an Ethernet cable when
+# one is plugged in and over its hotspot otherwise, with nothing to change.
 # A server named here also makes a usb or ios setting wifi: a fork's comma side
 # read this file before the wifi setting existed, with the link set to iOS, and
 # that comma must not start holding the port (and drop a red panda on a hub)
@@ -52,6 +54,12 @@ DIAL_PORT = WIFI_DIAL[1]
 # to turn it on, changes nothing now. Read when a large model is built
 PIPELINE_FILE = Path('/data/jetlink_pipeline')
 PIPELINE_OFF_FILE = Path('/data/jetlink_pipeline_off')
+# Over an Ethernet cable a phone answers a frame in ~10 ms, inside the frame,
+# so it is not pipelined and each frame publishes its own answer, 50 ms
+# fresher, unless the fork's param says so (Keys.pipeline_lan). A phone in the
+# background or warm misses the hold over a cable too, so a fork may default
+# it on. PIPELINE_LAN_FILE present pipelines it as over Wi-Fi whatever the param
+PIPELINE_LAN_FILE = Path('/data/jetlink_pipeline_lan')
 # the kernel's IPv4 routing table, where an interface's default gateway is
 ROUTE_FILE = Path('/proc/net/route')
 # the network interfaces there are, by name: a name that is none is a host name
@@ -136,6 +144,18 @@ class Settings:
     key = self.keys.charge_phone
     return bool(key) and self.params.get_bool(key) is True
 
+  def pipeline_lan(self) -> bool:
+    """Is a cable pipelined while the phone is slow (pipeline_mode 'auto')?
+    The fork's param when it declares one; on without one, or when the param
+    store does not know the key (a prebuilt build older than the key)."""
+    key = getattr(self.keys, 'pipeline_lan', None)
+    if not key:
+      return True
+    try:
+      return self.params.get_bool(key) is not False
+    except Exception:
+      return True
+
   def marks(self) -> dict[str, int]:
     """When each watched param last changed, by key; 0 for one that is unset."""
     out = {}
@@ -155,26 +175,52 @@ def dial_configured() -> str | None:
     return None
 
 
-def pipelined() -> bool:
-  """Pipelined over Wi-Fi unless PIPELINE_OFF_FILE is there."""
+def pipeline_mode(wired: bool = False, lan: bool = False, server: bool | str | None = None) -> str:
+  """'on', 'off' or 'auto' (model_state.AutoPipeline: pipelined only while
+  the phone is slow). PIPELINE_OFF_FILE: off. Else `server`, the phone's own
+  setting at its hello (True, False or 'auto'), when it has one. Else Wi-Fi
+  is on, a cable on with PIPELINE_LAN_FILE, auto with `lan`
+  (Settings.pipeline_lan), off without."""
   try:
-    return not PIPELINE_OFF_FILE.exists()
+    if PIPELINE_OFF_FILE.exists():
+      return 'off'
+    lan_file = PIPELINE_LAN_FILE.exists()
   except OSError:
-    return True
+    lan_file = False
+  if server is True or server is False:
+    return 'on' if server else 'off'
+  if server == 'auto':
+    return 'auto'
+  if not wired or lan_file:
+    return 'on'
+  return 'auto' if lan else 'off'
+
+
+def pipelined(wired: bool = False, lan: bool = False, server: bool | str | None = None) -> bool:
+  """Pipelined at all, always or while slow (pipeline_mode)."""
+  return pipeline_mode(wired, lan, server) != 'off'
+
+
+def _routes() -> list[list[str]]:
+  """The kernel's IPv4 routes, one list of ROUTE_FILE's fields a route."""
+  try:
+    rows = ROUTE_FILE.read_text().splitlines()[1:]
+  except OSError:
+    return []
+  return [fields for fields in (row.split() for row in rows) if len(fields) > 2]
+
+
+def _ip(hex_field: str) -> str:
+  import socket
+  import struct
+  return socket.inet_ntoa(struct.pack('<L', int(hex_field, 16)))
 
 
 def _gateway(iface: str) -> str | None:
   """The default gateway on `iface`, from the kernel's routing table, or None."""
-  import socket
-  import struct
-  try:
-    rows = ROUTE_FILE.read_text().splitlines()[1:]
-  except OSError:
-    return None
-  for row in rows:
-    fields = row.split()
-    if len(fields) > 2 and fields[0] == iface and fields[1] == '00000000':
-      return socket.inet_ntoa(struct.pack('<L', int(fields[2], 16)))
+  for fields in _routes():
+    if fields[0] == iface and fields[1] == '00000000':
+      return _ip(fields[2])
   return None
 
 
@@ -210,34 +256,101 @@ def _discovered(ident: str | None, fallback: tuple[str, int] | None = None) -> t
   return gateway, DIAL_PORT
 
 
-def wifi_dial(default: tuple[str, int] = WIFI_DIAL) -> tuple[str, int]:
-  """Where the wifi setting dials now: DIAL_FILE's server, else `default`.
-  Raises ConnectionError while an interface the file names is down or has no
-  gateway, or a host name it names does not resolve, so the join tries again
-  rather than dials somewhere else."""
+def _link_of(host: str) -> str | None:
+  """The interface `host` sits on directly (a route with no gateway, the
+  longest that covers it), or None when it is reached through a gateway or
+  not at all."""
   import ipaddress
-  value = dial_configured()
-  if value is None:
-    # WIFI_DIAL stands for no server named: find the phone. A caller that
-    # names its own server (a bench, a test) is dialed as it says
-    return _discovered(None, fallback=WIFI_DIAL) if default == WIFI_DIAL else default
-  if value == AUTO or value.startswith(AUTO + ':'):
-    return _discovered(value[len(AUTO) + 1:] or None)
-  host, sep, port = value.rpartition(':')
-  if not sep:
-    host, port = value, ''
+  addr = ipaddress.ip_address(host)
+  best, best_len = None, -1
+  for fields in _routes():
+    if len(fields) < 8 or fields[2] != '00000000':
+      continue
+    try:
+      net = ipaddress.ip_network(f"{_ip(fields[1])}/{_ip(fields[7])}", strict=False)
+    except ValueError:
+      continue
+    if addr in net and net.prefixlen > best_len and net.prefixlen > 0:
+      best, best_len = fields[0], net.prefixlen
+  return best
+
+
+def _carrier(iface: str) -> bool:
+  """Has `iface` a link (a cable in, a radio associated)? One that cannot say
+  counts as up."""
   try:
-    ipaddress.ip_address(host)
-  except ValueError:
-    if (NET_DIR / host).exists():
-      gateway = _gateway(host)
-      if gateway is None:
-        raise ConnectionError(f"{host} (from {DIAL_FILE}) is down or has no gateway") from None
-      host = gateway
-    else:
-      # not an interface here: the phone's name, on a network whose DNS knows it
-      address = _resolve(host)
-      if address is None:
-        raise ConnectionError(f"{host} (from {DIAL_FILE}) is no interface and does not resolve") from None
-      host = address
-  return host, int(port) if port.isdigit() else DIAL_PORT
+    return (NET_DIR / iface / 'carrier').read_text().strip() != '0'
+  except (OSError, ValueError):
+    return True
+
+
+def dial_targets() -> list[str]:
+  """DIAL_FILE's servers in the order they are tried; empty when it names none."""
+  value = dial_configured()
+  return value.replace(',', ' ').split() if value else []
+
+
+def wifi_dials(default: tuple[str, int] = WIFI_DIAL) -> list[tuple[str, int, str]]:
+  """Where the wifi setting dials now, in order: (host, port, interface) for
+  each of DIAL_FILE's servers whose link is up, else `default`. A host named
+  by its address is up while an interface with a link has a route straight to
+  it; an interface, while it has a default gateway; a name, while it resolves;
+  `auto`, while a phone's beacon is heard. The interface is '' where that is
+  not known. With one server named it is dialed whatever its link says,
+  as before there could be more. Raises ConnectionError while none is up, so
+  the join tries again rather than dials somewhere else."""
+  import ipaddress
+  targets = dial_targets()
+  if not targets:
+    # WIFI_DIAL stands for no server named: find the phone (its beacons, else
+    # the hotspot's gateway). A caller that names its own server (a bench, a
+    # test) is dialed as it says
+    host, port_n = _discovered(None, fallback=WIFI_DIAL) if default == WIFI_DIAL else default
+    return [(host, port_n, _link_of(host) or '')]
+  out = []
+  why = None
+  for target in targets:
+    if target == AUTO or target.startswith(AUTO + ':'):
+      try:
+        host, port_n = _discovered(target[len(AUTO) + 1:] or None)
+      except ConnectionError as e:
+        why = str(e)
+        continue   # no beacon yet: the next target, or the join tries again
+      out.append((host, port_n, _link_of(host) or ''))
+      continue
+    host, sep, port = target.rpartition(':')
+    if not sep:
+      host, port = target, ''
+    port_n = int(port) if port.isdigit() else DIAL_PORT
+    try:
+      ipaddress.ip_address(host)
+    except ValueError:
+      if (NET_DIR / host).exists():
+        gateway = _gateway(host)
+        if gateway is not None and (len(targets) == 1 or _carrier(host)):
+          out.append((gateway, port_n, host))
+      else:
+        # not an interface here: the phone's name, on a network whose DNS knows it
+        address = _resolve(host)
+        if address is not None:
+          out.append((address, port_n, _link_of(address) or ''))
+        else:
+          why = f"{host} (from {DIAL_FILE}) is no interface and does not resolve"
+      continue
+    iface = _link_of(host)
+    if len(targets) == 1:
+      out.append((host, port_n, iface or ''))
+    elif iface is not None and _carrier(iface):
+      out.append((host, port_n, iface))
+  if not out:
+    if why is not None and len(targets) == 1:
+      raise ConnectionError(why)
+    what = targets[0] if len(targets) == 1 else 'any of ' + ' '.join(targets)
+    raise ConnectionError(f"{what} (from {DIAL_FILE}) is down or has no gateway")
+  return out
+
+
+def wifi_dial(default: tuple[str, int] = WIFI_DIAL) -> tuple[str, int]:
+  """The first of wifi_dials: where the wifi setting dials now."""
+  host, port, _ = wifi_dials(default)[0]
+  return host, port

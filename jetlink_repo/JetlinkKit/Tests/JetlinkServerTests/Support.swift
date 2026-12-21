@@ -1,4 +1,5 @@
 import Foundation
+import JetlinkKit
 import JetlinkORT
 import JetlinkTestSupport
 import Testing
@@ -57,6 +58,7 @@ final class FlakyBackend: EngineBackend, @unchecked Sendable {
   private var loaded = 0
   private let fields: [String: String]
   private let coolsWhenIdle: Bool
+  private var storage: StorageNeed?
 
   /// `coolsWhenIdle`: its engines say they do, as a Neural Engine one does.
   init(describing fields: [String: String] = [:], coolsWhenIdle: Bool = false) {
@@ -88,6 +90,14 @@ final class FlakyBackend: EngineBackend, @unchecked Sendable {
 
   var counts: (builds: Int, loads: Int) { lock.withLock { (built, loaded) } }
 
+  /// What it says a model takes on disk; nil, the default, makes no estimate.
+  var need: StorageNeed? {
+    get { lock.withLock { storage } }
+    set { lock.withLock { storage = newValue } }
+  }
+
+  func storageNeed(modelBytes: Int64) -> StorageNeed? { need }
+
   func deriveSpec(model: URL, sha256: String, nbytes: Int64, frameSkip: Int) throws -> ModelSpec {
     try inner.deriveSpec(model: model, sha256: sha256, nbytes: nbytes, frameSkip: frameSkip)
   }
@@ -116,6 +126,8 @@ final class FailingEngine: Engine {
   let inner: any Engine
   let coolsWhenIdle: Bool
   let failure: () -> (any Error)?
+  /// Warm runs between sessions so far, counted under the host's lock.
+  private(set) var idleRuns = 0
 
   init(_ inner: any Engine, coolsWhenIdle: Bool = false, failure: @escaping () -> (any Error)?) {
     self.inner = inner
@@ -136,6 +148,12 @@ final class FailingEngine: Engine {
   func run() throws {
     if let failure = failure() { throw failure }
     try inner.run()
+  }
+
+  func runIdle() throws {
+    idleRuns += 1
+    if let failure = failure() { throw failure }
+    try inner.runIdle()
   }
 }
 
@@ -224,7 +242,7 @@ extension CommaClient {
   /// (WANT_HIDDEN); the rest get it less hidden_state. Returns the hello and
   /// the frames sent.
   @discardableResult
-  func replay(_ golden: Golden, exact: Bool = Golden.exact) throws -> (hello: [String: Any], frames: Int) {
+  func replay(_ golden: Golden, exact: Bool = Golden.exact, inParts: Bool = false) throws -> (hello: [String: Any], frames: Int) {
     let hello = try hello()
     let ready = try ensureEngine(model: golden.model, sha256: golden.sha256)
     let spec = try ModelSpec.from(ready["spec"] as! [String: Any])
@@ -232,12 +250,25 @@ extension CommaClient {
     let count = golden.frames.count / frameBytes
     for i in 0..<count {
       let whole = i % 2 == 1
+      let start = i * frameBytes
+      let image = Data(golden.frames[start..<(start + spec.warpedBytes)])
+      var flags: Wire.Flag = whole ? .wantHidden : []
+      var tail = Data()
+      if inParts {
+        // as a comma over Ethernet sends them uncompressed: the first half
+        // ahead as a plain FRAME_PART on the stream, the rest behind the request
+        flags.insert(.framePreloaded)
+        let half = spec.warpedBytes / 2
+        try send(.framePart, Self.framePart(frame: UInt32(i), total: spec.warpedBytes, offset: 0, image.prefix(half)))
+        tail = Self.framePart(frame: UInt32(i), total: spec.warpedBytes, offset: half, image.suffix(from: half))
+      }
       var request = withUnsafeBytes(of: UInt32(i).littleEndian) { Data($0) }
-      request.append(contentsOf: withUnsafeBytes(of: (whole ? Wire.Flag.wantHidden.rawValue : 0).littleEndian) { Data($0) })
+      request.append(contentsOf: withUnsafeBytes(of: flags.rawValue.littleEndian) { Data($0) })
       // the image and the scalars: a queued graph's recorded prev_feat is
       // not sent, the server feeds back its own
-      let start = i * frameBytes
-      request.append(golden.frames[start..<(start + spec.warpedBytes + spec.packedBytes)])
+      if !inParts { request.append(image) }
+      request.append(golden.frames[(start + spec.warpedBytes)..<(start + spec.warpedBytes + spec.packedBytes)])
+      request.append(tail)
       try send(.inferReq, request)
       let reply = try recv(.inferResp)
       #expect(reply.status == Wire.Status.ok.rawValue)
@@ -254,6 +285,16 @@ extension CommaClient {
       }
     }
     return (hello, count)
+  }
+
+  /// A plain FRAME_PART body: one piece of `bytes` at `offset`.
+  static func framePart(frame: UInt32, total: Int, offset: Int, _ bytes: Data) -> Data {
+    var out = Data()
+    for word in [frame, UInt32(total), 1, 0, UInt32(offset), UInt32(bytes.count)] {
+      withUnsafeBytes(of: word.littleEndian) { out.append(contentsOf: $0) }
+    }
+    out.append(bytes)
+    return out
   }
 }
 

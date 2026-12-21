@@ -75,15 +75,71 @@ struct ServerHooksTests {
     return try client.recv(.inferResp)
   }
 
+  @Test("LAN negotiates early TCP frames without opening UDP or requiring Wi-Fi settings")
+  func lanAhead() throws {
+    for compression in [false, true] {
+      for wifi in [false, true] {
+        try serve(hooks: ServerHooks(compressedFrames: compression, framesAheadOverWiFi: wifi, compressOverLAN: { false })) { _, client in
+          let lan = try client.hello(link: ["kind": "tcp", "lan_ahead_tcp": true])
+          #expect(lan["lan_ahead_tcp"] as? Bool == true)
+          #expect(lan["frame_parts"] as? Bool == true)
+          #expect(lan["frame_port"] == nil && lan["frame_token"] == nil)
+          let legacy = try client.hello(link: ["kind": "tcp"])
+          #expect(legacy["lan_ahead_tcp"] == nil)
+          #expect((legacy["frame_port"] != nil) == (compression && wifi))
+        }
+      }
+    }
+  }
+
   @Test("The hello carries Python's keys, the host's sleep_after and what the backend adds")
   func hello() throws {
     let python: Set = [
       "protocol", "backend", "runtime_version", "device", "engine_state", "loaded", "frames_served", "cached_models", "telemetry", "sleep_after",
+      "pick", "fetches", "frame_parts", "frame_codecs", "frame_part_codecs",
     ]
     try serve(hooks: ServerHooks()) { _, client in
       let hello = try client.hello()
       #expect(Set(hello.keys) == python)
       #expect(hello["sleep_after"] as? Double == 0)
+      // nothing picked yet, and no control layer to download for the comma
+      #expect(hello["pick"] is NSNull)
+      #expect(hello["fetches"] as? Bool == false)
+      // frames may come in parts, ahead of their request
+      #expect(hello["frame_parts"] as? Bool == true)
+      // and the image compressed
+      #expect(hello["frame_codecs"] as? [String] == ["zstd-hdelta"])
+      // and a frame ahead compressed too
+      #expect(hello["frame_part_codecs"] as? [String] == ["zstd-hdelta"])
+    }
+    // the app's Pipelined setting, read at each hello
+    let pipeline = Flag()
+    try serve(hooks: ServerHooks(pipeline: { pipeline.on ? .always : .off })) { _, client in
+      let off = try client.hello()
+      #expect(off["pipeline"] as? Bool == false)
+      pipeline.on = true
+      let on = try client.hello()
+      #expect(on["pipeline"] as? Bool == true)
+    }
+    try serve(hooks: ServerHooks(pipeline: { .auto })) { _, client in
+      let auto = try client.hello()
+      #expect(auto["pipeline"] as? String == "auto")
+    }
+    try serve(hooks: ServerHooks(compressedFrames: false, compressOverLAN: { true })) { _, client in
+      let hello = try client.hello()
+      #expect(hello["frame_codecs"] == nil)
+      #expect(hello["frame_part_codecs"] == nil)
+      // the master switch off: nothing compressed, over LAN either
+      #expect(hello["compress_lan"] == nil)
+    }
+    // over LAN: read at each hello
+    let lan = Flag()
+    try serve(hooks: ServerHooks(compressOverLAN: { lan.on })) { _, client in
+      let off = try client.hello()
+      #expect(off["compress_lan"] as? Bool == false)
+      lan.on = true
+      let on = try client.hello()
+      #expect(on["compress_lan"] as? Bool == true)
     }
     let trt = FlakyBackend(describing: ["trt_version": "10.3.0"])
     try serve(hooks: ServerHooks(sleepAfter: 900), backend: trt) { _, client in
@@ -134,6 +190,29 @@ struct ServerHooksTests {
       let report = try server.host.benchmark(seconds: 1, run: BenchmarkRun())
       #expect(report.thermalAtStart == "serious" && report.thermalAtEnd == "serious")
       #expect(report.windows.allSatisfy { $0.thermal == "serious" })
+    }
+  }
+
+  @Test("A probe's frames are the same every run, from a reset, and it waits for the comma to go")
+  func probe() throws {
+    let golden = try Golden("tiny_stateful")
+    try serve(hooks: ServerHooks()) { server, client in
+      _ = try client.ensureEngine(model: golden.model, sha256: golden.sha256)
+      #expect(throws: (any Error).self) { try server.host.probe() }
+      client.close()
+      #expect(eventually(timeout: 10) { server.host.lock.withLock { server.host.session == nil } })
+      let first = try server.host.probe(frames: 6)
+      let again = try server.host.probe(frames: 6)
+      #expect(first.outputs.count == 6)
+      #expect(first.outputs == again.outputs)
+      // frames differ, and the history carries: the same frame gives another answer later
+      #expect(first.outputs[0] != first.outputs[1])
+      let spec = try ModelSpec.from(golden.spec)
+      #expect(first.outputs.allSatisfy { $0.count == spec.outputCount })
+      #expect(Set(first.slices.map(\.name)) == Set(spec.outputSlices.map(\.name)))
+      let same = OutputParity.compare(candidate: again.outputs, reference: first.outputs, slices: first.slices)
+      #expect(same.passed, "\(same.text)")
+      #expect(!server.host.lock.withLock { server.host.benchmarking })
     }
   }
 
@@ -296,5 +375,14 @@ struct ServerHooksTests {
       try handle(.inferReq, seq: 2, Data(count: Wire.inferReqSize + spec.warpedBytes + spec.packedBytes))
     }
     #expect(fatal.all == ["CUDA_ERROR_ILLEGAL_ADDRESS"])
+  }
+}
+
+private final class Flag: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value = false
+  var on: Bool {
+    get { lock.withLock { value } }
+    set { lock.withLock { value = newValue } }
   }
 }

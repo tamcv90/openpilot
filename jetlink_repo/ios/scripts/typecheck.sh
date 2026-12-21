@@ -31,7 +31,7 @@ let package = Package(
 )
 SWIFT
 
-find "$IOS_DIR/Jetlink" -name '*.swift' -exec ln -sf {} "$WORK/Sources/JetlinkApp/" \;
+find "$IOS_DIR/Jetlink" "$IOS_DIR/Shared" -name '*.swift' -exec ln -sf {} "$WORK/Sources/JetlinkApp/" \;
 cd "$WORK"
 swift build --triple arm64-apple-ios26.1 --sdk "$(xcrun --sdk iphoneos --show-sdk-path)"
 echo "the iPhone app compiles and links for arm64 iOS 26.1"

@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import secrets
+import struct
 import threading
 import sys
 import time
@@ -59,10 +60,14 @@ StopFn = Callable[[], bool]
 # it on those runs, or the log would carry zeros where it goes.
 RAW_PRED_ENV = 'SEND_RAW_PRED'
 # a frame answered this late logs where its time went (_note_rtt)
-STALL_LOG = 0.25
+STALL_LOG = 0.12
 # round trips kept between rtt_stats() calls: 10 s at 20 Hz, twice over
 RTTS_KEPT = 400
 
+
+# a frame ahead on the Wi-Fi stream waits this long for a frame loop that is
+# sending on it, then goes whole
+AHEAD_TX_WAIT_S = 0.008
 
 class Sent(NamedTuple):
   """A frame sent and not yet answered."""
@@ -116,22 +121,55 @@ class JetlinkClient:
     self._in_flight: deque[Sent] = deque()
     # seqs sent with no reply wanted (leave): an ERROR to one is not this link's
     self._no_reply_wanted: set[int] = set()
+    # HOLD_STATUS seqs not answered yet, and whether the server said it does not know HOLD_STATUS
+    self._hold_status_seqs: set[int] = set()
+    self.hold_status_off = False
+    # the newest COMMAND the server sent and nobody has taken yet (take_command)
+    self._command: dict | None = None
+    self._command_id = -1
     # frames the server never answered this session, for the log: a lost
     # datagram is one, and to the caller a held frame like any late reply
     self.frames_lost = 0
     # frames not sent because max_in_flight were unanswered, and answered
     # frames' (round trip, server total) in s since the last rtt_stats()
     self.frames_skipped = 0
+    self.ahead_refused = 0     # parts not sent ahead because the host was behind (_behind)
     self._rtts: list[tuple[float, float]] = []
+    # the newest frame's round trip (s), and how many have been noted: the
+    # model state's automatic pipelining reads them (model_state.AutoPipeline)
+    self.last_rtt = 0.0
+    self.rtt_count = 0
     # take a server's offer of frame datagrams (_take_datagrams); False keeps frames on the stream, for A/B runs
     self.allow_datagrams = True
     # does the server take frames in parts (FRAME_PART), by its hello
     self.frame_parts = False
+    # the phone's say on pipelining at its hello (hello); None when it has none
+    self.pipeline_wanted: bool | str | None = None
     # compress the image when the server offers codec.CODEC (_take_codec);
     # False keeps frames plain, for A/B runs
     self.allow_compression = True
     self.compress = False
     self._encoder: codec.FrameEncoder | None = None
+    # frames ahead (FRAME_PART) go compressed: over Wi-Fi datagrams, to a
+    # server that lists codec.CODEC in frame_part_codecs (_take_datagrams). Their
+    # own encoder: the early warp's thread sends them, beside the frame loop
+    self.compress_parts = False
+    # a phone dialed over an Ethernet cable (link.Link._dial): ~1 Gbit/s, where
+    # a frame goes plain in ~2 ms and compressing it costs the comma ~5 ms. Its
+    # frames go plain unless the phone asks for them compressed on a cable
+    # (its hello's 'compress_lan', the app's "Compress Frames over LAN"), and
+    # frames ahead go on the stream either way (_take_datagrams)
+    self.lan = False
+    # The LAN adapter's rates: Link samples them at dial and sets a refresh
+    # the model state calls once a second while the link is up.
+    self.lan_info: dict = {}
+    self.lan_refresh: Callable[[], dict] | None = None
+    # frames ahead go a camera's half at a time, and the frame loop waits for
+    # the early work (ahead.AheadWarp): compressed parts, or any over a LAN
+    self.ahead_split = False
+    # by a piece's plain bytes: a whole frame, or one camera's half of it
+    self._part_encoders: dict[int, codec.FrameEncoder] = {}
+    self._part_lock = threading.Lock()
     # the frame whose image went ahead as datagrams: its request follows it there
     self._ahead_by_datagram: int | None = None
     # a message's seq and its bytes go out together: the frame loop sends
@@ -215,11 +253,22 @@ class JetlinkClient:
                     str(state.get('sha256'))[:16], wanted[:16])
       else:
         self._engine_state = state
+    elif msg.msg_type == P.Msg.COMMAND:
+      try:
+        cmd = json.loads(bytes(msg.payload))
+        cid = int(cmd['id'])
+      except (ValueError, TypeError, KeyError) as e:
+        log.warning("bad command from the server: %s", e)
+        return
+      if cid > self._command_id:   # a late duplicate or an older one never wins
+        self._command_id, self._command = cid, cmd
     elif msg.msg_type == P.Msg.ERROR:
       e = json.loads(bytes(msg.payload))
       if msg.seq in self._no_reply_wanted:
         # an older server answering a message it does not know; see leave()
         self._no_reply_wanted.discard(msg.seq)
+        if msg.seq in self._hold_status_seqs:
+          self.hold_status_off = True   # an older server: do not send it again
         log.info("the server did not take seq %d (%s: %s)", msg.seq, e.get('error'), e.get('detail'))
         return
       raise LinkError(f"server error: {e.get('error')}: {e.get('detail')}")
@@ -239,7 +288,7 @@ class JetlinkClient:
       msg = self.t.recv(timeout=remaining)
       if msg.msg_type == msg_type and msg.seq == seq:
         return msg
-      if msg.msg_type in (P.Msg.PROGRESS, P.Msg.ENGINE_RESP, P.Msg.ERROR):
+      if msg.msg_type in (P.Msg.PROGRESS, P.Msg.ENGINE_RESP, P.Msg.ERROR, P.Msg.COMMAND):
         self._dispatch(msg)
         continue
       if msg.msg_type == P.Msg.INFER_RESP and any(f.seq == msg.seq for f in self._in_flight):
@@ -271,6 +320,8 @@ class JetlinkClient:
     if link:
       # Which link this is and how fast: the server shows it (USB 3, USB 2,
       # TCP), and only this end always knows. See Transport.link_info.
+      if self.lan and link.get('kind') == 'tcp' and hasattr(self.t, 'ahead_on_stream'):
+        link = {**link, 'lan_ahead_tcp': True}
       client['link'] = link
     # a new session: frames of the old one still unanswered will not be, and
     # its last output is nothing the new model may publish
@@ -282,6 +333,10 @@ class JetlinkClient:
     resp = json.loads(bytes(self._expect(P.Msg.HELLO_RESP, seq, timeout).payload))
     self._take_datagrams(resp)
     self.frame_parts = bool(resp.get('frame_parts'))
+    # the phone's own say on pipelining (its "Pipelined" setting), true or
+    # false; None when it has none, and the comma's setting decides
+    wanted = resp.get('pipeline')
+    self.pipeline_wanted = wanted if isinstance(wanted, bool) or wanted == 'auto' else None
     self._take_codec(resp)
     return resp
 
@@ -289,7 +344,8 @@ class JetlinkClient:
     """Compressed images when the server lists codec.CODEC in frame_codecs,
     this end allows it and has zstandard; plain ones otherwise, as before."""
     offered = hello.get('frame_codecs') or []
-    self.compress = bool(self.allow_compression and codec.CODEC in offered and codec.available())
+    self.compress = bool(self.allow_compression and codec.CODEC in offered and codec.available()
+                         and (not self.lan or hello.get('compress_lan') is True))
     if self.compress:
       log.info("frames go to the server compressed (%s)", codec.CODEC)
     elif self._encoder is not None:
@@ -307,20 +363,94 @@ class JetlinkClient:
 
   def codec_stats(self) -> dict:
     """Compression so far on this client, for the log; {} when frames go plain."""
+    out = {}
     e = self._encoder
-    if not self.compress or e is None or not e.frames:
-      return {}
-    return {'codec': codec.CODEC, 'codec_ratio': round(e.raw_bytes / max(1, e.sent_bytes), 2),
-            'codec_kb': round(e.sent_bytes / e.frames / 1024), 'codec_ms': round(e.encode_s / e.frames * 1e3, 2)}
+    if self.compress and e is not None and e.frames:
+      out = {'codec': codec.CODEC, 'codec_ratio': round(e.raw_bytes / max(1, e.sent_bytes), 2),
+             'codec_kb': round(e.sent_bytes / e.frames / 1024), 'codec_ms': round(e.encode_s / e.frames * 1e3, 2)}
+    encoders = list(self._part_encoders.values())
+    pieces = sum(e.frames for e in encoders)
+    if self.compress_parts and pieces:
+      out.update(ahead_codec_pieces=pieces, ahead_codec_kb=round(sum(e.sent_bytes for e in encoders) / pieces / 1024),
+                 ahead_codec_ms=round(sum(e.encode_s for e in encoders) / pieces * 1e3, 2))
+    return out
+
+  def _encode_part(self, frame_id: int, total: int, pieces, restart: bool):
+    """Frames ahead as one compressed FRAME_PART's body: each piece encoded
+    on its own (protocol.FRAME_PART_COMPRESSED), behind its plain length. A
+    piece must be whole rows of the image, cut into codec.CHUNKS of whole
+    rows; None for anything else, which goes plain."""
+    if not self.compress_parts or total != self.spec.warped_nbytes or not pieces:
+      return None
+    row = int(self.spec.warped_shape[-1])
+    views = []
+    for offset, buf in pieces:
+      view = memoryview(buf).cast('B')
+      if offset % row or view.nbytes % (row * codec.CHUNKS) or not view.nbytes or offset + view.nbytes > total:
+        return None
+      views.append((offset, view))
+    body, heads = [], []
+    with self._part_lock:
+      for offset, view in views:
+        encoder = self._part_encoders.get(view.nbytes)
+        if encoder is None:
+          encoder = self._part_encoders[view.nbytes] = codec.FrameEncoder((view.nbytes // row, row))
+        # new bytes objects each frame: nothing here is reused by the next
+        encoded = encoder.encode(view)
+        plain = struct.pack('<I', view.nbytes)
+        heads.append((offset, len(plain) + sum(len(b) for b in encoded)))
+        body += [plain, *encoded]
+    return (P.pack_frame_part(frame_id, total, heads, restart=restart, compressed=True), *body)
 
   def _take_datagrams(self, hello: dict) -> None:
-    """Frames as datagrams when the server offers them (only a phone's server,
-    over the cable). A session that offers none puts frames back on the link."""
+    """Frames as datagrams when the server offers them: a phone's server over
+    the cable, or over Wi-Fi when it was told to ("Send Frames Ahead over
+    Wi-Fi") and takes its frames ahead compressed, which a frame then needs:
+    393 KB plain is slower over Wi-Fi than the 160 KB request it would save.
+    A session that offers none puts frames back on the link."""
     port, token = hello.get('frame_port'), hello.get('frame_token')
-    if port and token is not None and self.allow_datagrams and self.t.use_datagrams(int(port), int(token)):
+    parts_codec = (self.allow_compression and codec.CODEC in (hello.get('frame_part_codecs') or [])
+                   and codec.available())
+    # A fresh hello cancels the previous session's stream offer. Older
+    # servers used the UDP offer as a proxy for accepting parts over TCP.
+    if hasattr(self.t, 'ahead_on_stream'):
+      self.t.ahead_on_stream = False
+    stream = hello.get('lan_ahead_tcp') is True and hello.get('frame_parts') is True
+    legacy = 'lan_ahead_tcp' not in hello and port and token is not None and self.allow_datagrams
+    if self.lan and 'lan_ahead_tcp' in hello and not stream:
+      self.t.stop_datagrams()
+      self.compress_parts = self.ahead_split = False
+      return
+    if self.lan and (stream or legacy) and hasattr(self.t, 'ahead_on_stream'):
+      # over a LAN cable frames ahead go on the stream, plain unless the phone
+      # asks (compress_lan): with compression off they used to stop going
+      # ahead at all, the Wi-Fi rule
+      self.t.stop_datagrams()
+      self.compress_parts = bool(parts_codec and hello.get('compress_lan') is True)
+      self.t.ahead_on_stream = True
+      self.ahead_split = True
+      log.info("frames ahead go to the server %s on the LAN stream",
+               f"compressed ({codec.CODEC})" if self.compress_parts else "plain")
+      return
+    if port and token is not None and self.allow_datagrams and self.t.use_datagrams(int(port), int(token), wifi=parts_codec):
       log.info("frames go to the server as datagrams (port %d)", int(port))
     else:
       self.t.stop_datagrams()
+    # compressed only where it pays: off the cable, whose datagrams carry a frame plain in ~4 ms
+    # (test 2026-12-12: JETLINK_AHEAD_PLAIN=1 or the file /data/jetlink_ahead_plain sends them plain)
+    plain = os.environ.get('JETLINK_AHEAD_PLAIN') == '1' or os.path.exists('/data/jetlink_ahead_plain')
+    self.compress_parts = bool(parts_codec and self.t.datagrams and not self.t.on_the_cable() and not plain)
+    # Over Wi-Fi frames ahead go on the stream (TcpTransport.ahead_on_stream):
+    # the phone offering datagrams there is its "Send Frames Ahead over Wi-Fi".
+    # JETLINK_AHEAD_UDP=1 or the file /data/jetlink_ahead_udp keeps the datagrams
+    udp = os.environ.get('JETLINK_AHEAD_UDP') == '1' or os.path.exists('/data/jetlink_ahead_udp')
+    if self.compress_parts and not udp and hasattr(self.t, 'ahead_on_stream'):
+      self.t.stop_datagrams()
+      self.t.ahead_on_stream = True
+    self.ahead_split = self.compress_parts
+    if self.compress_parts:
+      log.info("frames ahead go to the server compressed (%s) %s", codec.CODEC,
+               "as Wi-Fi datagrams" if self.t.datagrams else "on the Wi-Fi stream")
 
   def state(self, timeout: float = 2.0) -> dict:
     seq = self._next_seq()
@@ -359,6 +489,29 @@ class JetlinkClient:
     except LinkError as e:
       self.dead = True
       log.warning("could not say why the link is left (%s)", e)
+
+  def take_command(self) -> dict | None:
+    """The newest COMMAND the server sent since the last call, or None."""
+    cmd, self._command = self._command, None
+    return cmd
+
+  def hold_status(self, status: dict, timeout: float = 0.05) -> None:
+    """Tell the server how near the comma is to handing the large model back
+    (HOLD_STATUS), so the phone can show the number that decides it. No
+    reply; an older server's ERROR stops further ones. Never raises: a send
+    that fails leaves the link dead, as any other send would."""
+    if self.dead or self.hold_status_off:
+      return
+    seq = self._next_seq()
+    self._no_reply_wanted.add(seq)
+    self._hold_status_seqs.add(seq)
+    if len(self._hold_status_seqs) > 64:
+      self._hold_status_seqs = set(sorted(self._hold_status_seqs)[-32:])
+    try:
+      self.t.send_json(P.Msg.HOLD_STATUS, seq, status, timeout=timeout)
+    except LinkError as e:
+      self.dead = True
+      log.warning("could not send the hold status (%s)", e)
 
   # -- model provisioning ---------------------------------------------------
 
@@ -468,6 +621,13 @@ class JetlinkClient:
 
   # -- inference ------------------------------------------------------------
 
+  def _behind(self) -> bool:
+    """As many frames unanswered as the transport allows (max_in_flight: 2
+    over Wi-Fi or a LAN, no limit on the cable): one more would queue behind
+    them and come back late too."""
+    limit = getattr(self.t, 'max_in_flight', 0)
+    return bool(limit) and len(self._in_flight) >= limit
+
   def send_frame_part(self, frame_id: int, total: int, pieces, wait: bool = True, restart: bool = False) -> bool:
     """Send pieces of frame `frame_id` ahead of its INFER_REQ: `pieces` is
     (offset, buffer) each, where the buffer's bytes go in the frame, and
@@ -487,19 +647,39 @@ class JetlinkClient:
       raise LinkError("ensure_engine() first")
     if self.dead:
       raise LinkError("link previously failed")
-    body = _frame_part(frame_id, total, pieces, restart)
+    if not wait and self._behind():
+      # Over Wi-Fi or a LAN the kernel takes a part however far behind the
+      # host is (a 4 MB send buffer), so going ahead skipped infer_begin's
+      # rule: 2026-12-16 18:00 three frames queued on the LAN, each answered
+      # late, twelve held frames in a row and a hand-back. Whole, the frame
+      # meets the rule and is held rather than queued behind the others
+      self.ahead_refused += 1
+      return False
+    body = self._encode_part(frame_id, total, pieces, restart) if not wait else None
+    if body is None:
+      body = _frame_part(frame_id, total, pieces, restart)
+    # Without `wait` not even for the link: a frame loop sending a frame whole
+    # holds it for the frame's whole send (25 ms over a phone's hotspot), and
+    # an early half that waited behind it came after its frame and held up the
+    # next one's early work (2026-12-12: 0 of 2400 frames early)
+    # On the Wi-Fi stream a moment for a frame loop finishing a send: the
+    # stream is the one channel, and an image ahead goes after what is on it
+    on_stream = getattr(self.t, 'ahead_on_stream', False) and not self.t.datagrams
+    if not (self._tx.acquire(timeout=AHEAD_TX_WAIT_S) if on_stream and not wait else self._tx.acquire(blocking=wait)):
+      return False
     try:
-      with self._tx:
-        seq = self._next_seq()
-        if wait:
-          self.t.send(P.Msg.FRAME_PART, seq, body, timeout=self.deadline)
-          return True
-        sent = self.t.send_ahead(P.Msg.FRAME_PART, seq, body)
-        self._ahead_by_datagram = frame_id if sent and self.t.datagrams else None
-        return sent
+      seq = self._next_seq()
+      if wait:
+        self.t.send(P.Msg.FRAME_PART, seq, body, timeout=self.deadline)
+        return True
+      sent = self.t.send_ahead(P.Msg.FRAME_PART, seq, body, timeout=self.deadline)
+      self._ahead_by_datagram = frame_id if sent and self.t.datagrams else None
+      return sent
     except LinkError:
       self.dead = True
       raise
+    finally:
+      self._tx.release()
 
   def frame_sum(self, timeout: float = 1.0) -> tuple[int, int, int]:
     """Debug: (s1, s2, bytes staged) for the frame as the server holds it."""
@@ -536,8 +716,7 @@ class JetlinkClient:
       self.dead = True
       raise LinkError(f"no answer to {len(self._in_flight)} frames in {self.deadline:.1f}s; link abandoned")
     if skip_if_busy and not preloaded:
-      limit = getattr(self.t, 'max_in_flight', 0)
-      if limit and len(self._in_flight) >= limit:
+      if self._behind():
         # the host is behind: a fresh frame later beats one queued behind
         # the others now, and the image is not even encoded
         self.frames_skipped += 1
@@ -629,6 +808,27 @@ class JetlinkClient:
         self._dispatch(msg)
     return answered
 
+  def read_waiting(self) -> int:
+    """Read every message that has already arrived, waiting for none: a
+    COMMAND the phone sent while no frame is out (the small model drives) is
+    taken up here (take_command). A late reply to a frame nobody waits for
+    any more is dropped. How many messages were read."""
+    read = 0
+    while True:
+      try:
+        msg = self.t.recv(timeout=0)
+      except LinkTimeout:
+        return read
+      except LinkError:
+        self.dead = True
+        raise
+      read += 1
+      if msg.msg_type == P.Msg.INFER_RESP:
+        if any(f.seq == msg.seq for f in self._in_flight):
+          self._take_reply(msg)
+        continue
+      self._dispatch(msg)
+
   @property
   def unanswered(self) -> int:
     """Frames sent and not yet answered."""
@@ -701,6 +901,7 @@ class JetlinkClient:
   def _note_rtt(self, frame_id: int, rtt: float, server: float) -> None:
     """A frame's round trip, for rtt_stats, and one answered past STALL_LOG
     to the log with where its time went."""
+    self.last_rtt, self.rtt_count = rtt, self.rtt_count + 1
     if len(self._rtts) < RTTS_KEPT:
       self._rtts.append((rtt, server))
     if rtt > STALL_LOG:
@@ -761,6 +962,10 @@ class JetlinkClient:
     if self._encoder is not None:
       self._encoder.close()
       self._encoder = None
+    with self._part_lock:
+      for encoder in self._part_encoders.values():
+        encoder.close()
+      self._part_encoders.clear()
     self.t.close()
 
 

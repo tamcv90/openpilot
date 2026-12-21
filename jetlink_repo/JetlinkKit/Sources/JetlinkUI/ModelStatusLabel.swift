@@ -58,7 +58,7 @@
             .foregroundStyle(SelectableTint(.green))
         }
         .fontWeight(.medium)
-        .help("Jetlink is using this model")
+        .help("Jetpilot is using this model")
       case let .failed(detail):
         Label {
           Text("Failed")

@@ -20,6 +20,7 @@ struct StatusContent: View {
   let state: StatusState
   var arrangement = Arrangement.column
   var actions = StatusActions()
+  @State private var confirmLANRetry = false
   /// Off only for snapshots: ImageRenderer draws nothing inside a ScrollView.
   var scrolls = true
 
@@ -43,10 +44,25 @@ struct StatusContent: View {
 
   private var layout: some View {
     VStack(spacing: StatusContent.spacing) {
+      // first, so stopping or starting never needs a scroll
+      stopButton
       if state.needsForeground {
         banner(
-          "Keep Jetlink on Screen", "The big model stops while Jetlink is in the background.",
+          "Keep Jetpilot on Screen", "The big model stops while Jetpilot is in the background. Turn on Run in Background in Settings to keep it going.",
           symbol: "exclamationmark.triangle.fill")
+      }
+      if let warning = state.slowWarning {
+        banner("Big Model Running Slowly", warning, symbol: "exclamationmark.triangle.fill")
+      }
+      if let placement = state.placement, placement.hasSignificantCPUFallback, state.slowWarning == nil {
+        let refusedNote = placement.refusedSummary.map { " Unsupported on ANE: \($0)." } ?? ""
+        banner(
+          "Core ML CPU Fallback",
+          "\(placement.cpu) of \(placement.operations) ops are running on the CPU (\(placement.cpuPercent)%), which adds heat.\(refusedNote)",
+          symbol: "cpu")
+      }
+      if let warning = state.storageWarning {
+        banner("Low Storage", warning, symbol: "externaldrive.badge.exclamationmark")
       }
       // in every arrangement: the Link tile's note sits below the fold upright
       // and is not drawn on a phone on its side, so a USB 2 cable, hub or
@@ -56,6 +72,7 @@ struct StatusContent: View {
           "\(medium.title) Link", "\(advice) \(USBSpeedGuide.summary(for: state.deviceName))",
           symbol: "tortoise.fill")
       }
+      LANSwitchCard(state: state, actions: actions)
       cards
     }
     // One column stays readable in a window wider than a phone.
@@ -64,26 +81,41 @@ struct StatusContent: View {
   }
 
   @ViewBuilder
+  private var ancillaryCards: some View {
+    if let handback = state.handback {
+      HandbackCard(info: handback)
+    }
+    if let power = state.power {
+      PowerCard(info: power)
+    }
+  }
+
+  @ViewBuilder
   private var cards: some View {
     switch arrangement {
     case .column:
       VStack(spacing: StatusContent.spacing) {
         HeroCard(state: state, actions: actions)
+        ancillaryCards
         if let recent = state.servedStats {
           latency(recent)
           if state.history.count > 1 {
             history
           }
-          SectionHeader("Link", detail: state.linkMedium?.phoneTitle)
+          SectionHeader("Link", detail: state.linkTitle)
           link(recent)
         }
         SectionHeader(state.deviceName)
         device
+        if hasDisplayCard { display }
       }
     case .sideways:
       HStack(alignment: .top, spacing: StatusContent.spacing) {
-        HeroCard(state: state, compact: true, actions: actions)
-          .frame(width: 330)
+        VStack(spacing: StatusContent.spacing) {
+          HeroCard(state: state, compact: true, actions: actions)
+          ancillaryCards
+        }
+        .frame(width: 330)
         VStack(spacing: StatusContent.spacing) {
           if let recent = state.servedStats {
             latency(recent, compact: true)
@@ -91,6 +123,7 @@ struct StatusContent: View {
           } else {
             device
           }
+          if hasDisplayCard { display }
         }
       }
     case .columns:
@@ -99,6 +132,7 @@ struct StatusContent: View {
       HStack(alignment: .top, spacing: StatusContent.spacing) {
         VStack(spacing: StatusContent.spacing) {
           HeroCard(state: state, actions: actions)
+          ancillaryCards
           if let recent = state.servedStats {
             latency(recent)
           }
@@ -108,14 +142,20 @@ struct StatusContent: View {
             if state.history.count > 1 {
               history
             }
-            SectionHeader("Link", detail: state.linkMedium?.phoneTitle)
+            SectionHeader("Link", detail: state.linkTitle)
             link(recent)
           }
           SectionHeader(state.deviceName)
           device
+          if hasDisplayCard { display }
         }
       }
     }
+  }
+
+  /// Stop while Jetpilot runs, Start once stopped: always there, one place.
+  private var stopButton: some View {
+    StopButton(state: state, actions: actions)
   }
 
   /// An orange banner over the cards: something the person should act on
@@ -146,10 +186,11 @@ struct StatusContent: View {
 
   private var history: some View {
     SummaryCard(title: "History", systemImage: "chart.xyaxis.line", tint: .purple, trailing: "2 min") {
-      LatencyHistoryChart(history: state.history)
+      LatencyHistoryChart(history: state.history, holdMs: state.holdMs)
     }
   }
 
+  @ViewBuilder
   private func link(_ recent: StatsEvent) -> some View {
     MetricGrid {
       GridRow {
@@ -160,6 +201,45 @@ struct StatusContent: View {
         MetricTile(
           title: "Slow Frames", systemImage: "tortoise.fill", tint: .pink,
           value: recent.slow.formatted(), note: recent.slow > 0 ? "Over 60 ms" : nil, noteTone: .red)
+      }
+    }
+    if let lan = state.hold?.lan, state.link.state == .connected {
+      SummaryCard(title: "Comma LAN", systemImage: "network", tint: .teal, trailing: lan.iface) {
+        let slow = (lan.ethernetMbps ?? 1000) < 1000
+        VStack(alignment: .leading, spacing: 6) {
+          LabeledContent("Ethernet", value: (lan.ethernetMbps.map { "\($0) Mbps" } ?? "Unknown")
+                         + (lan.duplex.map { " · \($0) duplex" } ?? ""))
+            .foregroundStyle(lan.duplex == "half" || slow ? Color.orange : Color.primary)
+          LabeledContent("USB adapter", value: lan.usbMbps.map { "\($0) Mbps" } ?? "Unknown")
+          LabeledContent("Frames", value: lan.compressed ? "Compressed" : "Plain")
+          LabeledContent("Early warp", value: lan.ahead ? "\(lan.used) used · \(lan.missed) missed" : "Off")
+          Text("Current link rates from the comma. Early warp counts cover this session.")
+            .font(.caption).foregroundStyle(.secondary)
+          if slow {
+            Divider()
+            if let retry = state.lanRetry, let feedback = retry.feedback() {
+              Text(feedback.text)
+                .font(.caption)
+                .foregroundStyle(feedback.rejected ? Color.red : Color.secondary)
+            }
+            Button {
+              confirmLANRetry = true
+            } label: {
+              Label("Retry 1000 Mbps", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(.bordered)
+            .disabled(!state.canRetryLAN || state.lanRetry?.feedback()?.waiting == true)
+            Text("Restarts Ethernet negotiation on the comma. Stop the car and disengage openpilot first; Jetlink reconnects in a few seconds.")
+              .font(.caption2)
+              .foregroundStyle(.secondary)
+          }
+        }
+        .font(.subheadline.monospacedDigit())
+      }
+      .confirmationDialog("Retry LAN at 1000 Mbps?", isPresented: $confirmLANRetry, titleVisibility: .visible) {
+        Button("Retry", role: .destructive) { actions.retryLAN() }
+      } message: {
+        Text("Jetlink drops for a few seconds. Use only when the car is stopped and openpilot is not engaged.")
       }
     }
   }
@@ -183,7 +263,7 @@ struct StatusContent: View {
           note: health.memoryNote, noteTone: health.memoryTone)
         MetricTile(
           title: "Link", systemImage: state.linkMedium == nil ? "cable.connector.slash" : "cable.connector", tint: .teal,
-          value: state.linkMedium?.phoneTitle ?? "None",
+          value: state.linkTitle ?? "None",
           note: linkNote, noteTone: state.linkMedium?.isSlow == true ? .orange : nil)
       }
     }
@@ -193,6 +273,42 @@ struct StatusContent: View {
   private var linkNote: String {
     guard let medium = state.linkMedium else { return state.cableAddress == nil ? "Waiting" : "Connecting" }
     return medium.isSlow ? "Slow, use USB 3" : "Connected"
+  }
+
+  /// Always shown: Driving Mode can be turned on before the comma connects.
+  private var hasDisplayCard: Bool { true }
+
+  private var display: some View {
+    SummaryCard(title: "Display & Accelerator", systemImage: "display", tint: .indigo) {
+      VStack(alignment: .leading, spacing: 12) {
+        if let placement = state.placement {
+          LabeledContent("Core ML Placement") {
+            Text(placement.summaryText)
+              .font(.footnote.monospacedDigit())
+              .foregroundStyle(placement.hasSignificantCPUFallback ? .orange : .secondary)
+          }
+          .font(.subheadline)
+        }
+        if state.placement != nil {
+          Divider()
+        }
+        Button(action: actions.enterDrivingMode) {
+          HStack {
+            Label("Driving Mode", systemImage: "moon.fill")
+              .font(.subheadline.weight(.semibold))
+            Spacer()
+            Text("Dimmed OLED")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+            Image(systemName: "chevron.right")
+              .font(.footnote.weight(.semibold))
+              .foregroundStyle(.tertiary)
+          }
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+      }
+    }
   }
 }
 
